@@ -1,0 +1,39 @@
+[package]
+name = "flash-size"
+version = "0.2.0"
+edition = "2021"
+description = "Fast disk space analyser"
+authors = ["Anthony Pannett"]
+build = "build.rs"
+
+[[bin]]
+name = "FlashSize"
+path = "src/main.rs"
+
+[workspace]
+members = ["setup"]
+
+[dependencies]
+eframe = "=0.29.1"
+egui_extras = "=0.29.1"
+rayon = "1.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+trash = "5"
+rfd = "0.15"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Registry",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
