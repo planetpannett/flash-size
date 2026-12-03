@@ -1,6 +1,11 @@
 # Flash Size 0.2.0
 
+<p align="center"><img src="assets/icon.png" alt="Flash Size logo" width="128"></p>
+
 A fast disk space analyser for Windows, written in Rust.
+
+
+![Flash Size](docs/screenshots/scan.png)
 
 ## Build
 
