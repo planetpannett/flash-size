@@ -101,6 +101,13 @@ pub struct Settings {
     pub hide_smaller_value: f64,
     pub hide_smaller_unit: Unit,
     pub top_files: usize,
+    // Keeping results current
+    pub watch_changes: bool,
+    pub save_scans: bool,
+    pub keep_scans: usize,
+    pub instant_reopen: bool,
+    pub hardlinks_once: bool,
+    pub show_owner: bool,
 }
 
 impl Default for Settings {
@@ -142,6 +149,12 @@ impl Default for Settings {
             hide_smaller_value: 50.0,
             hide_smaller_unit: Unit::MB,
             top_files: 500,
+            watch_changes: true,
+            save_scans: true,
+            keep_scans: 5,
+            instant_reopen: true,
+            hardlinks_once: false,
+            show_owner: false,
         }
     }
 }
@@ -271,6 +284,12 @@ impl Settings {
         kv("hide_smaller_value", self.hide_smaller_value.to_string());
         kv("hide_smaller_unit", self.hide_smaller_unit.label().into());
         kv("top_files", self.top_files.to_string());
+        kv("watch_changes", b(self.watch_changes).into());
+        kv("save_scans", b(self.save_scans).into());
+        kv("keep_scans", self.keep_scans.to_string());
+        kv("instant_reopen", b(self.instant_reopen).into());
+        kv("hardlinks_once", b(self.hardlinks_once).into());
+        kv("show_owner", b(self.show_owner).into());
         o
     }
 
@@ -348,6 +367,12 @@ impl Settings {
                 "hide_smaller_unit" => {
                     s.hide_smaller_unit = unit_from(v).unwrap_or(s.hide_smaller_unit)
                 }
+                "watch_changes" => s.watch_changes = pb(v).unwrap_or(s.watch_changes),
+                "save_scans" => s.save_scans = pb(v).unwrap_or(s.save_scans),
+                "keep_scans" => s.keep_scans = v.trim().parse().unwrap_or(s.keep_scans).clamp(1, 50),
+                "instant_reopen" => s.instant_reopen = pb(v).unwrap_or(s.instant_reopen),
+                "hardlinks_once" => s.hardlinks_once = pb(v).unwrap_or(s.hardlinks_once),
+                "show_owner" => s.show_owner = pb(v).unwrap_or(s.show_owner),
                 "top_files" => {
                     s.top_files = v
                         .parse::<usize>()

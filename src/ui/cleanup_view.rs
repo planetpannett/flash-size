@@ -14,6 +14,8 @@ pub enum CleanupOutcome {
     Close,
     RunAsAdmin,
     Cleaned(u64),
+    EmptyFolders,
+    Duplicates,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -268,6 +270,12 @@ impl CleanupView {
                 }
                 if ui.add_enabled(self.busy.is_none(), egui::Button::new("Check again")).clicked() {
                     self.find();
+                }
+                if ui.button("Empty folders…").on_hover_text("Find empty folders in the current scan").clicked() {
+                    out = CleanupOutcome::EmptyFolders;
+                }
+                if ui.button("Duplicate files…").on_hover_text("Find duplicate files in the current scan").clicked() {
+                    out = CleanupOutcome::Duplicates;
                 }
             });
         });

@@ -3,6 +3,9 @@
 
 mod cleanup;
 mod drives;
+mod dupes;
+mod export;
+mod fileops;
 mod filters;
 mod fmt;
 mod mft;
@@ -10,9 +13,11 @@ mod platform;
 mod scan;
 mod settings;
 mod shell;
+mod snapshot;
 mod treemap;
 mod ui;
 mod unlock;
+mod watch;
 
 use eframe::egui;
 use settings::Settings;

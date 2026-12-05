@@ -53,6 +53,13 @@ pub mod glyph {
     pub const CHECK: char = '\u{E73E}';
     pub const WARNING: char = '\u{E7BA}';
     pub const BROOM: char = '\u{E74D}';
+    pub const HISTORY: char = '\u{E81C}';
+    pub const COMPARE: char = '\u{E8AB}';
+    pub const MOVE: char = '\u{E8DE}';
+    pub const GLOBE: char = '\u{E774}';
+    pub const TABLE: char = '\u{E80A}';
+    pub const PERSON: char = '\u{E77B}';
+    pub const EYE: char = '\u{E7B3}';
 }
 
 #[derive(Clone, Copy)]

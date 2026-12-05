@@ -2,6 +2,7 @@ pub mod app;
 pub mod cleanup_view;
 pub mod options;
 pub mod theme;
+pub mod tools_view;
 pub mod unlock_view;
 pub mod widgets;
 

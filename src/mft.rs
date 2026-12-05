@@ -641,11 +641,7 @@ mod tests {
         assert!(!entries[33].in_use);
         assert_eq!(entries[31].modified, filetime_to_unix(ft));
 
-        let ctx = ScanCtx {
-            progress: Arc::new(Progress::default()),
-            cluster: 4096,
-            excludes: Vec::new(),
-        };
+        let ctx = ScanCtx::new(Arc::new(Progress::default()), 4096, Vec::new());
         let kids = build_children(&entries, &ctx, Path::new("C:\\"));
         let mut names: Vec<_> = kids.iter().map(|k| k.name.clone()).collect();
         names.sort();

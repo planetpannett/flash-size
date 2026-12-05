@@ -511,6 +511,41 @@ impl OptionsView {
             "Leave out empty card readers, disconnected network drives and other drive letters that report no size.",
             &mut d.hide_no_media,
         );
+        switch_row(
+            ui,
+            p,
+            "Keep results up to date",
+            "After a scan, watch the folder and update sizes as files are added, changed or deleted, without rescanning.",
+            &mut d.watch_changes,
+        );
+        switch_row(
+            ui,
+            p,
+            "Count hard-linked files once",
+            "A file with several names (common in C:\\Windows) is only counted the first time. Slower without fast NTFS mode; fast NTFS mode always does this.",
+            &mut d.hardlinks_once,
+        );
+        switch_row(
+            ui,
+            p,
+            "Save each scan",
+            "Keep a copy of finished scans so you can compare with them later (Scan › Compare with earlier).",
+            &mut d.save_scans,
+        );
+        card(ui, p, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Saved scans to keep for each folder").font(bold_font(13.0)));
+                ui.add(egui::DragValue::new(&mut d.keep_scans).range(1..=50));
+            });
+        });
+        ui.add_space(4.0);
+        switch_row(
+            ui,
+            p,
+            "Show the last scan straight away",
+            "When Flash Size opens on a folder scanned before, show that scan at once and refresh it in the background.",
+            &mut d.instant_reopen,
+        );
         card(ui, p, |ui| {
             ui.label(RichText::new("Skip these folders").font(bold_font(13.0)));
             ui.label(

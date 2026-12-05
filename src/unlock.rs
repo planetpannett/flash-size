@@ -636,6 +636,9 @@ mod imp {
     pub fn force_close_handles(_t: &[PathBuf], _p: &[u32]) -> usize {
         0
     }
+    pub fn owner_of(_path: &Path) -> Option<String> {
+        None
+    }
 }
 
 pub use imp::*;

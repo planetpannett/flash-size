@@ -104,6 +104,63 @@ mod imp {
             fs_name_len: u32,
         ) -> i32;
         fn SetErrorMode(mode: u32) -> u32;
+        fn CreateFileW(
+            name: *const u16,
+            access: u32,
+            share: u32,
+            security: *const c_void,
+            disposition: u32,
+            flags: u32,
+            template: *mut c_void,
+        ) -> *mut c_void;
+        fn GetFileInformationByHandle(h: *mut c_void, info: *mut ByHandleInfo) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleInfo {
+        attributes: u32,
+        created: [u32; 2],
+        accessed: [u32; 2],
+        written: [u32; 2],
+        volume_serial: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+
+    /// (number of hard links, unique file id) of a file.
+    pub fn link_info(p: &Path) -> Option<(u32, u128)> {
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const OPEN_EXISTING: u32 = 3;
+        const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        let w = wide(p);
+        unsafe {
+            let h = CreateFileW(
+                w.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                7,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                BACKUP_SEMANTICS | OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            );
+            if h.is_null() || h as isize == -1 {
+                return None;
+            }
+            let mut info = ByHandleInfo::default();
+            let ok = GetFileInformationByHandle(h, &mut info) != 0;
+            CloseHandle(h);
+            if !ok {
+                return None;
+            }
+            let index = ((info.index_high as u128) << 32) | info.index_low as u128;
+            Some((info.links, ((info.volume_serial as u128) << 64) | index))
+        }
     }
 
     #[link(name = "mpr")]
@@ -381,6 +438,11 @@ mod imp {
     }
     pub fn drives() -> Vec<String> {
         vec!["/".to_string()]
+    }
+    pub fn link_info(p: &Path) -> Option<(u32, u128)> {
+        use std::os::unix::fs::MetadataExt;
+        let m = std::fs::symlink_metadata(p).ok()?;
+        Some((m.nlink() as u32, ((m.dev() as u128) << 64) | m.ino() as u128))
     }
     pub fn drive_infos() -> Vec<crate::drives::DriveInfo> {
         vec![crate::drives::DriveInfo { root: "/".into(), ready: true, total: 1, ..Default::default() }]

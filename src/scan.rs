@@ -7,11 +7,11 @@
 
 use crate::filters::glob_match;
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// "No node" marker (the root's parent).
@@ -21,6 +21,9 @@ pub const ATTR_READONLY: u32 = 0x1;
 pub const ATTR_HIDDEN: u32 = 0x2;
 pub const ATTR_SYSTEM: u32 = 0x4;
 pub const ATTR_COMPRESSED: u32 = 0x800;
+/// Not a Windows attribute: marks the second and later names of a
+/// hard-linked file, which are listed but not counted again.
+pub const ATTR_HARDLINK: u32 = 0x8000_0000;
 
 /// Live counters shared with the UI while a scan runs.
 #[derive(Default)]
@@ -73,9 +76,36 @@ pub struct ScanCtx {
     /// Cluster size used to estimate allocated space.
     pub cluster: u64,
     pub excludes: Vec<Exclude>,
+    /// Count hard-linked files once (needs each file opened, so slower).
+    pub hardlinks: bool,
+    pub seen_links: Mutex<HashSet<u128>>,
 }
 
 impl ScanCtx {
+    pub fn new(progress: Arc<Progress>, cluster: u64, excludes: Vec<Exclude>) -> Self {
+        Self {
+            progress,
+            cluster,
+            excludes,
+            hardlinks: false,
+            seen_links: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// True if this file is another name of a hard-linked file already counted.
+    pub fn repeat_link(&self, path: &Path) -> bool {
+        if !self.hardlinks {
+            return false;
+        }
+        match crate::platform::link_info(path) {
+            Some((links, id)) if links > 1 => match self.seen_links.lock() {
+                Ok(mut seen) => !seen.insert(id),
+                Err(_) => false,
+            },
+            _ => false,
+        }
+    }
+
     pub fn excluded(&self, path: &Path, name: &str) -> bool {
         if self.excludes.is_empty() {
             return false;
@@ -170,7 +200,12 @@ pub fn scan_children(path: &Path, ctx: &ScanCtx) -> Vec<Raw> {
             }
             dirs.push((dp, name, modified, attrs));
         } else {
-            let size = md.map(|m| m.len()).unwrap_or(0);
+            let mut size = md.map(|m| m.len()).unwrap_or(0);
+            let mut attrs = attrs;
+            if size > 0 && ctx.repeat_link(&e.path()) {
+                size = 0;
+                attrs |= ATTR_HARDLINK;
+            }
             bytes += size;
             out.push(Raw {
                 name,
@@ -252,10 +287,89 @@ where
     }
 
     // List the top level now, so the UI can show it straight away.
+    let (top, dirs) = list_top(&path, &ctx);
+    let tree = Tree::build(path, root_modified, top);
+    let root = tree.root;
+    let jobs: Vec<(PathBuf, u32)> = dirs
+        .into_iter()
+        .filter_map(|(dp, name)| tree.child_named(root, &name).map(|id| (dp, id)))
+        .collect();
+    finish_scan(tree, jobs, ctx, started, note, send);
+}
+
+/// Scan several drive letters (e.g. the shares of one storage pool) as one
+/// tree. The root is named `name`; each drive is a folder under it.
+pub fn run_pool_scan<F>(name: String, roots: Vec<PathBuf>, ctx: Arc<ScanCtx>, send: F)
+where
+    F: Fn(ScanEvent) + Send + Clone,
+{
+    let started = Instant::now();
+    let mut drives: Vec<Raw> = Vec::new();
+    let mut lists: Vec<Vec<(PathBuf, String)>> = Vec::new();
+    for r in &roots {
+        let (top, dirs) = list_top(r, &ctx);
+        let modified = fs::metadata(r)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .map(secs)
+            .unwrap_or(0);
+        drives.push(Raw {
+            name: r.display().to_string(),
+            size: 0,
+            alloc: 0,
+            modified,
+            attrs: 0,
+            is_dir: true,
+            children: top,
+        });
+        lists.push(dirs);
+    }
+    let tree = Tree::build_pool(name, roots.clone(), drives);
+    let mut jobs: Vec<(PathBuf, u32)> = Vec::new();
+    for (r, dirs) in roots.iter().zip(lists) {
+        let Some(did) = tree.child_named(tree.root, &r.display().to_string()) else { continue };
+        for (dp, name) in dirs {
+            if let Some(id) = tree.child_named(did, &name) {
+                jobs.push((dp, id));
+            }
+        }
+    }
+    finish_scan(tree, jobs, ctx, started, None, send);
+}
+
+/// Send the first tree, scan each top-level folder in parallel, then finish.
+fn finish_scan<F>(
+    tree: Tree,
+    jobs: Vec<(PathBuf, u32)>,
+    ctx: Arc<ScanCtx>,
+    started: Instant,
+    note: Option<String>,
+    send: F,
+) where
+    F: Fn(ScanEvent) + Send + Clone,
+{
+    let pending: Vec<u32> = jobs.iter().map(|j| j.1).collect();
+    send(ScanEvent::Root { tree, pending });
+    let ctx2 = ctx.clone();
+    jobs.into_par_iter()
+        .for_each_with(send.clone(), move |send, (dp, id)| {
+            let children = scan_children(&dp, &ctx2);
+            send(ScanEvent::Dir { node: id, children });
+        });
+    send(ScanEvent::Done {
+        secs: started.elapsed().as_secs_f64(),
+        fast: false,
+        note,
+    });
+}
+
+/// The entries directly inside `path` (files complete, folders empty), and
+/// the folders still to scan.
+fn list_top(path: &Path, ctx: &ScanCtx) -> (Vec<Raw>, Vec<(PathBuf, String)>) {
     let p = &ctx.progress;
     let mut top: Vec<Raw> = Vec::new();
     let mut dirs: Vec<(PathBuf, String)> = Vec::new();
-    match fs::read_dir(&path) {
+    match fs::read_dir(path) {
         Ok(rd) => {
             for e in rd.flatten() {
                 let Ok(ft) = e.file_type() else { continue };
@@ -269,7 +383,7 @@ where
                     .and_then(|m| m.modified().ok())
                     .map(secs)
                     .unwrap_or(0);
-                let attrs = md.as_ref().map(attrs_of).unwrap_or(0);
+                let mut attrs = md.as_ref().map(attrs_of).unwrap_or(0);
                 if ft.is_dir() {
                     let dp = e.path();
                     if ctx.excluded(&dp, &name) {
@@ -287,7 +401,11 @@ where
                         children: Vec::new(),
                     });
                 } else {
-                    let size = md.map(|m| m.len()).unwrap_or(0);
+                    let mut size = md.map(|m| m.len()).unwrap_or(0);
+                    if size > 0 && ctx.repeat_link(&e.path()) {
+                        size = 0;
+                        attrs |= ATTR_HARDLINK;
+                    }
                     p.files.fetch_add(1, Ordering::Relaxed);
                     p.bytes.fetch_add(size, Ordering::Relaxed);
                     top.push(Raw {
@@ -306,33 +424,40 @@ where
             p.errors.fetch_add(1, Ordering::Relaxed);
         }
     }
+    (top, dirs)
+}
 
-    let tree = Tree::build(path, root_modified, top);
-    let ids: HashMap<String, u32> = tree.nodes[tree.root as usize]
-        .children
-        .iter()
-        .filter(|&&c| tree.nodes[c as usize].is_dir)
-        .map(|&c| (tree.nodes[c as usize].name.clone(), c))
-        .collect();
-    let pending: Vec<u32> = ids.values().copied().collect();
-    send(ScanEvent::Root { tree, pending });
-
-    let jobs: Vec<(PathBuf, u32)> = dirs
-        .into_iter()
-        .filter_map(|(dp, name)| ids.get(&name).map(|&id| (dp, id)))
-        .collect();
-    let ctx2 = ctx.clone();
-    jobs.into_par_iter()
-        .for_each_with(send.clone(), move |send, (dp, id)| {
-            let children = scan_children(&dp, &ctx2);
-            send(ScanEvent::Dir { node: id, children });
-        });
-
-    send(ScanEvent::Done {
-        secs: started.elapsed().as_secs_f64(),
-        fast: false,
-        note,
-    });
+/// One entry read from disk, for keeping the tree up to date.
+pub fn read_entry(path: &Path, ctx: &ScanCtx) -> Option<Raw> {
+    let md = fs::symlink_metadata(path).ok()?;
+    if md.file_type().is_symlink() {
+        return None;
+    }
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let modified = md.modified().ok().map(secs).unwrap_or(0);
+    let attrs = attrs_of(&md);
+    if md.is_dir() {
+        Some(Raw {
+            children: scan_children(path, ctx),
+            name,
+            size: 0,
+            alloc: 0,
+            modified,
+            attrs,
+            is_dir: true,
+        })
+    } else {
+        let size = md.len();
+        Some(Raw {
+            name,
+            size,
+            alloc: ctx.alloc_of(size),
+            modified,
+            attrs,
+            is_dir: false,
+            children: Vec::new(),
+        })
+    }
 }
 
 pub struct Node {
@@ -365,7 +490,10 @@ impl Node {
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub root: u32,
+    /// The scanned folder. Empty for a pool scan, whose drives are in `roots`.
     pub root_path: PathBuf,
+    /// Drive roots of a pool scan (empty for a normal scan).
+    pub roots: Vec<PathBuf>,
     /// Bumped on every change so cached views know to refresh.
     pub generation: u64,
 }
@@ -428,8 +556,127 @@ impl Tree {
             nodes,
             root,
             root_path,
+            roots: Vec::new(),
             generation: 1,
         }
+    }
+
+    /// A tree over several drive roots, each a folder under a root called `name`.
+    pub fn build_pool(name: String, roots: Vec<PathBuf>, drives: Vec<Raw>) -> Tree {
+        let mut t = Tree::build(PathBuf::new(), 0, drives);
+        let r = t.root as usize;
+        t.nodes[r].name = name;
+        t.roots = roots;
+        t
+    }
+
+    pub fn is_pool(&self) -> bool {
+        !self.roots.is_empty()
+    }
+
+    /// A real folder on the scanned drive (for free space, cluster size).
+    pub fn disk_path(&self) -> PathBuf {
+        self.roots.first().cloned().unwrap_or_else(|| self.root_path.clone())
+    }
+
+    /// What to show for a node's location (the pool name for a pool's root).
+    pub fn display_path(&self, id: u32) -> String {
+        if id == self.root && self.is_pool() {
+            self.nodes[id as usize].name.clone()
+        } else {
+            self.path_of(id).display().to_string()
+        }
+    }
+
+    /// The scan root, and a pool's drive roots, can't be deleted or moved.
+    pub fn is_protected(&self, id: u32) -> bool {
+        id == self.root
+            || id as usize >= self.nodes.len()
+            || (self.is_pool() && self.nodes[id as usize].parent == self.root)
+    }
+
+    /// A child of `dir` by name (exact match first, then ignoring case).
+    pub fn child_named(&self, dir: u32, name: &str) -> Option<u32> {
+        let kids = &self.nodes.get(dir as usize)?.children;
+        kids.iter()
+            .copied()
+            .find(|&c| self.nodes[c as usize].name == name)
+            .or_else(|| {
+                let l = name.to_lowercase();
+                kids.iter()
+                    .copied()
+                    .find(|&c| self.nodes[c as usize].name.to_lowercase() == l)
+            })
+    }
+
+    /// The node at `path`, if it is part of the tree.
+    pub fn find_path(&self, path: &Path) -> Option<u32> {
+        let (mut cur, rest) = if self.is_pool() {
+            let mut found = None;
+            for &d in &self.nodes[self.root as usize].children {
+                let dp = Path::new(&self.nodes[d as usize].name);
+                if let Some(rest) = strip_prefix_nocase(path, dp) {
+                    found = Some((d, rest));
+                    break;
+                }
+            }
+            found?
+        } else {
+            (self.root, strip_prefix_nocase(path, &self.root_path)?)
+        };
+        for c in rest.components() {
+            match c {
+                Component::Normal(n) => cur = self.child_named(cur, &n.to_string_lossy())?,
+                Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        Some(cur)
+    }
+
+    /// Add a newly found file or folder under `parent`. Returns its id.
+    pub fn add_child(&mut self, parent: u32, raw: Raw) -> u32 {
+        let id = flatten(raw, parent, &mut self.nodes);
+        self.nodes[parent as usize].children.push(id);
+        let (size, alloc, files, dirs, is_dir) = {
+            let n = &self.nodes[id as usize];
+            (n.size, n.alloc, n.files, n.dirs, n.is_dir)
+        };
+        let (df, dd) = if is_dir { (files as i128, dirs as i128 + 1) } else { (1, 0) };
+        self.place(parent, id);
+        self.apply_delta(parent, size as i128, alloc as i128, df, dd);
+        self.generation += 1;
+        id
+    }
+
+    /// A file's size or date changed on disk.
+    pub fn update_file(&mut self, id: u32, size: u64, alloc: u64, modified: i64, attrs: u32) {
+        let (parent, os, oa) = {
+            let n = &mut self.nodes[id as usize];
+            let old = (n.parent, n.size, n.alloc);
+            n.size = size;
+            n.alloc = alloc;
+            n.modified = modified;
+            n.attrs = attrs;
+            old
+        };
+        if parent != NONE {
+            self.place(parent, id);
+            self.apply_delta(parent, size as i128 - os as i128, alloc as i128 - oa as i128, 0, 0);
+        }
+        self.generation += 1;
+    }
+
+    /// Move `child` to its place in `dir`'s size-sorted child list.
+    fn place(&mut self, dir: u32, child: u32) {
+        let mut ch = std::mem::take(&mut self.nodes[dir as usize].children);
+        if let Some(i) = ch.iter().position(|&c| c == child) {
+            ch.remove(i);
+        }
+        let size = self.nodes[child as usize].size;
+        let at = ch.partition_point(|&c| self.nodes[c as usize].size >= size);
+        ch.insert(at, child);
+        self.nodes[dir as usize].children = ch;
     }
 
     pub fn path_of(&self, id: u32) -> PathBuf {
@@ -502,12 +749,6 @@ impl Tree {
         (count, size, alloc)
     }
 
-    fn resort(&mut self, id: u32) {
-        let mut ch = std::mem::take(&mut self.nodes[id as usize].children);
-        ch.sort_by(|a, b| self.nodes[*b as usize].size.cmp(&self.nodes[*a as usize].size));
-        self.nodes[id as usize].children = ch;
-    }
-
     /// Add a size/count change to `id` and every folder above it.
     fn apply_delta(&mut self, mut id: u32, dsize: i128, dalloc: i128, dfiles: i128, ddirs: i128) {
         while id != NONE {
@@ -518,8 +759,11 @@ impl Tree {
                 n.files = (n.files as i128 + dfiles).max(0) as u64;
                 n.dirs = (n.dirs as i128 + ddirs).max(0) as u64;
             }
-            self.resort(id);
-            id = self.nodes[id as usize].parent;
+            let parent = self.nodes[id as usize].parent;
+            if parent != NONE && dsize != 0 {
+                self.place(parent, id);
+            }
+            id = parent;
         }
     }
 
@@ -574,6 +818,7 @@ impl Tree {
                 let n = &self.nodes[new as usize];
                 (n.size, n.alloc, n.files, n.dirs)
             };
+            self.place(parent, new);
             self.apply_delta(
                 parent,
                 ns as i128 - os as i128,
@@ -584,5 +829,82 @@ impl Tree {
         }
         self.generation += 1;
         new
+    }
+}
+
+/// `path` with `prefix` taken off the front, ignoring letter case.
+fn strip_prefix_nocase<'a>(path: &'a Path, prefix: &Path) -> Option<&'a Path> {
+    if let Ok(r) = path.strip_prefix(prefix) {
+        return Some(r);
+    }
+    let mut it = path.components();
+    for want in prefix.components() {
+        let got = it.next()?;
+        let a = got.as_os_str().to_string_lossy().to_lowercase();
+        let b = want.as_os_str().to_string_lossy().to_lowercase();
+        if a != b {
+            return None;
+        }
+    }
+    Some(it.as_path())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(name: &str, size: u64) -> Raw {
+        Raw { name: name.into(), size, alloc: size, modified: 0, attrs: 0, is_dir: false, children: Vec::new() }
+    }
+    fn dir(name: &str, children: Vec<Raw>) -> Raw {
+        Raw { name: name.into(), size: 0, alloc: 0, modified: 0, attrs: 0, is_dir: true, children }
+    }
+
+    #[test]
+    fn edits_keep_totals_and_order() {
+        let root = if cfg!(windows) { "C:\\data" } else { "/data" };
+        let mut t = Tree::build(
+            PathBuf::from(root),
+            0,
+            vec![dir("A", vec![file("a1", 100), file("a2", 50)]), dir("B", vec![file("b1", 10)]), file("x", 5)],
+        );
+        let r = t.root;
+        assert_eq!(t.nodes[r as usize].size, 165);
+        let a = t.child_named(r, "a").unwrap();
+        let a2 = t.find_path(&PathBuf::from(root).join("A").join("A2")).unwrap();
+        assert_eq!(t.nodes[a2 as usize].name, "a2");
+        // grow a file: totals and order follow
+        let b = t.child_named(r, "B").unwrap();
+        let b1 = t.child_named(b, "b1").unwrap();
+        t.update_file(b1, 1000, 1000, 1, 0);
+        assert_eq!(t.nodes[r as usize].size, 1155);
+        assert_eq!(t.nodes[r as usize].children[0], b);
+        // add and remove
+        let n = t.add_child(a, dir("new", vec![file("n1", 7), file("n2", 3)]));
+        assert_eq!(t.nodes[a as usize].files, 4);
+        assert_eq!(t.nodes[r as usize].dirs, 3);
+        assert_eq!(t.nodes[r as usize].size, 1165);
+        t.remove(n);
+        assert_eq!(t.nodes[r as usize].size, 1155);
+        assert_eq!(t.nodes[r as usize].files, 4);
+        assert!(t.find_path(&PathBuf::from(root).join("A").join("new")).is_none());
+        assert!(t.find_path(Path::new("/elsewhere/A")).is_none());
+    }
+
+    #[test]
+    fn pool_paths() {
+        let t = Tree::build_pool(
+            "Pool".into(),
+            vec![PathBuf::from("/s"), PathBuf::from("/t")],
+            vec![dir("/s", vec![file("m.mkv", 9)]), dir("/t", vec![dir("TV", vec![file("e.mkv", 4)])])],
+        );
+        assert!(t.is_pool());
+        assert_eq!(t.display_path(t.root), "Pool");
+        let e = t.find_path(Path::new("/t/TV/e.mkv")).unwrap();
+        assert_eq!(t.path_of(e), PathBuf::from("/t/TV/e.mkv"));
+        let s = t.child_named(t.root, "/s").unwrap();
+        assert!(t.is_protected(s));
+        assert!(!t.is_protected(e));
+        assert_eq!(t.nodes[t.root as usize].size, 13);
     }
 }

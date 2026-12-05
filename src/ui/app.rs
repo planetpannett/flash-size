@@ -4,6 +4,7 @@
 use super::cleanup_view::{CleanupOutcome, CleanupView};
 use super::options::{OptionsOutcome, OptionsView};
 use super::theme::{self, glyph, icon_font, Pal};
+use super::tools_view::{DupesView, EmptyView, ScansView, ToolOutcome};
 use super::unlock_view::{UnlockMode, UnlockOutcome, UnlockView};
 use super::widgets::{big_button, group, icon, logo_texture, pct_bar, small_button, text_button, title_bar, window_frame};
 use crate::filters::{self, Age, Filters, Kind, Show};
@@ -11,7 +12,8 @@ use crate::scan::{self, Node, Progress, Raw, ScanCtx, ScanEvent, Tree, NONE};
 use crate::settings::{Settings, SizeMode, ThemeMode, Unit};
 use crate::treemap::{self, Block, R};
 use crate::drives::DriveRow;
-use crate::{fmt, platform, shell};
+use crate::watch::WatchMsg;
+use crate::{dupes, export, fileops, fmt, platform, shell, snapshot, watch};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, RichText, Sense, Stroke};
 use egui_extras::{Column, TableBuilder};
 use std::cell::{Cell, RefCell};
@@ -28,13 +30,132 @@ enum Msg {
     Scan(ScanEvent),
     Rescanned { node: u32, children: Vec<Raw> },
     Deleted { node: u32, result: Result<(), String> },
+    Watch(WatchMsg),
+    Loaded {
+        purpose: LoadFor,
+        result: Result<(snapshot::Header, Tree), String>,
+    },
+    Bulk {
+        ok: Vec<(PathBuf, u64)>,
+        failed: Vec<(PathBuf, String)>,
+        moved_to: Option<PathBuf>,
+    },
+    Saved(Result<PathBuf, String>, bool),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum LoadFor {
+    /// The last scan, shown while a fresh one runs.
+    Startup,
+    Compare,
+    Open,
 }
 
 enum Job {
     Idle,
-    Scanning { progress: Arc<Progress>, started: Instant, fast: bool },
+    /// `background`: a refresh; the tree on screen stays until it finishes.
+    Scanning { progress: Arc<Progress>, started: Instant, fast: bool, background: bool },
     Rescanning { progress: Arc<Progress> },
     Deleting { name: String },
+    Loading { what: String },
+    Bulk { label: String },
+}
+
+/// What a scan covers: one folder, or every drive letter of a storage pool.
+#[derive(Clone, PartialEq)]
+enum Target {
+    Path(PathBuf),
+    Pool { name: String, roots: Vec<PathBuf> },
+}
+
+impl Target {
+    fn key(&self) -> String {
+        match self {
+            Target::Path(p) => snapshot::key_for_path(p),
+            Target::Pool { roots, .. } => snapshot::key_for_pool(roots),
+        }
+    }
+    fn label(&self) -> String {
+        match self {
+            Target::Path(p) => p.display().to_string(),
+            Target::Pool { name, roots } => {
+                let letters: Vec<String> = roots
+                    .iter()
+                    .map(|r| r.display().to_string().trim_end_matches('\\').to_string())
+                    .collect();
+                format!("{name} ({})", letters.join(" "))
+            }
+        }
+    }
+    fn disk_path(&self) -> PathBuf {
+        match self {
+            Target::Path(p) => p.clone(),
+            Target::Pool { roots, .. } => roots.first().cloned().unwrap_or_default(),
+        }
+    }
+    /// For settings.ini (`|` separates list items there, so use `>`).
+    fn to_setting(&self) -> String {
+        match self {
+            Target::Path(p) => p.display().to_string(),
+            Target::Pool { name, roots } => {
+                let mut s = format!("pool>{}", name.replace(['>', '|'], " "));
+                for r in roots {
+                    s.push('>');
+                    s.push_str(&r.display().to_string());
+                }
+                s
+            }
+        }
+    }
+    fn from_setting(s: &str) -> Target {
+        if let Some(rest) = s.strip_prefix("pool>") {
+            let mut parts = rest.split('>');
+            let name = parts.next().unwrap_or("Pool").to_string();
+            let roots: Vec<PathBuf> = parts.filter(|p| !p.is_empty()).map(PathBuf::from).collect();
+            if !roots.is_empty() {
+                return Target::Pool { name, roots };
+            }
+        }
+        Target::Path(PathBuf::from(platform::normalize(s)))
+    }
+    fn from_header(h: &snapshot::Header) -> Target {
+        if h.roots.is_empty() {
+            Target::Path(h.root_path.clone())
+        } else {
+            Target::Pool {
+                name: h.label.clone(),
+                roots: h.roots.clone(),
+            }
+        }
+    }
+}
+
+/// A comparison with an earlier saved scan.
+struct CompareState {
+    old: Tree,
+    created: i64,
+    /// For each node of the current tree, its size then (u64::MAX = new).
+    matched: Vec<u64>,
+    gone: u64,
+    gen: u64,
+    computed: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ExportKind {
+    Csv,
+    Excel,
+    Html,
+}
+
+enum BulkOp {
+    Delete(bool),
+    Move(PathBuf),
+}
+
+struct BulkAsk {
+    ids: Vec<u32>,
+    permanent: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -63,6 +184,7 @@ enum SortBy {
     Alloc,
     Files,
     Modified,
+    Change,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,6 +195,20 @@ enum ChartColour {
 
 enum Action {
     Select(u32),
+    Click { id: u32, ctrl: bool, shift: bool },
+    SelectAll,
+    ClearSelection,
+    AskBulk(bool),
+    MoveSelection,
+    CopyPaths,
+    ScanPool(String, Vec<PathBuf>),
+    FindDuplicates,
+    FindDuplicatesIn(u32),
+    MoveOne(u32),
+    FindEmpty,
+    OpenScans,
+    SaveScan,
+    StopCompare,
     Navigate(u32),
     Back,
     Forward,
@@ -99,7 +235,7 @@ enum Action {
     OpenOptions,
     OpenCleanup,
     EmptyRecycleBin,
-    Export,
+    Export(ExportKind),
     CopyList,
     SetSort(SortBy),
     SetRTab(RTab),
@@ -218,6 +354,29 @@ pub struct App {
     shortcuts: bool,
     report: Option<ReportState>,
     logo: Option<egui::TextureHandle>,
+
+    egui_ctx: egui::Context,
+    target: Option<Target>,
+    watcher: Option<watch::Watcher>,
+    /// Size of each scan target the first time it was fully scanned since
+    /// Flash Size opened: (size, allocated).
+    baseline: HashMap<String, (u64, u64)>,
+    /// A refresh being built while the old tree stays on screen.
+    incoming: Option<Tree>,
+    /// Showing a saved scan from this time (not a live one).
+    cached_from: Option<i64>,
+    multi: HashSet<u32>,
+    anchor: Option<u32>,
+    last_rows: RefCell<Vec<u32>>,
+    compare: Option<CompareState>,
+    owners: RefCell<(u64, HashMap<u32, Option<String>>)>,
+    owner_budget: Cell<u32>,
+    owner_waiting: Cell<bool>,
+    dupes: Option<DupesView>,
+    dupes_ask: Option<String>,
+    empty: Option<EmptyView>,
+    scans: Option<ScansView>,
+    bulk_ask: Option<BulkAsk>,
 }
 
 fn now_secs() -> i64 {
@@ -225,6 +384,16 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// "+1.2 GB" (grown), "−300 MB" (shrunk), "new", with a colour.
+fn delta_text(d: Option<i128>, p: &Pal) -> (String, Color32) {
+    match d {
+        None => ("new".into(), p.accent),
+        Some(0) => ("—".into(), p.muted),
+        Some(d) if d > 0 => (format!("+{}", fmt::size(d as u64)), p.warn),
+        Some(d) => (format!("−{}", fmt::size(d.unsigned_abs() as u64)), p.ok),
+    }
 }
 
 fn load_drives(s: &Settings) -> Vec<DriveRow> {
@@ -264,16 +433,18 @@ impl App {
             .unwrap_or_else(|| "C:\\".into());
         let (tx, rx) = mpsc::channel();
 
-        let mut start_path = start;
-        if start_path.is_none() {
-            use crate::settings::StartAction;
-            let list = match settings.start_action {
-                StartAction::Nothing => Vec::new(),
-                StartAction::LastPaths => settings.last_paths.clone(),
-                StartAction::Fixed => settings.start_paths.clone(),
-            };
-            start_path = list.first().map(PathBuf::from);
-        }
+        let start_target: Option<Target> = match start {
+            Some(p) => Some(Target::Path(PathBuf::from(platform::normalize(&p.to_string_lossy())))),
+            None => {
+                use crate::settings::StartAction;
+                let list = match settings.start_action {
+                    StartAction::Nothing => Vec::new(),
+                    StartAction::LastPaths => settings.last_paths.clone(),
+                    StartAction::Fixed => settings.start_paths.clone(),
+                };
+                list.first().map(|s| Target::from_setting(s))
+            }
+        };
 
         let mut app = Self {
             pal,
@@ -288,10 +459,7 @@ impl App {
             back: Vec::new(),
             fwd: Vec::new(),
             cluster: 4096,
-            path_input: start_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or(default_path),
+            path_input: start_target.as_ref().map(|t| t.label()).unwrap_or(default_path),
             drives,
             open_pools: HashSet::new(),
             rtab: RTab::Home,
@@ -327,19 +495,55 @@ impl App {
             report: None,
             logo: logo_texture(&cc.egui_ctx),
             settings,
+            egui_ctx: cc.egui_ctx.clone(),
+            target: None,
+            watcher: None,
+            baseline: HashMap::new(),
+            incoming: None,
+            cached_from: None,
+            multi: HashSet::new(),
+            anchor: None,
+            last_rows: RefCell::new(Vec::new()),
+            compare: None,
+            owners: RefCell::new((0, HashMap::new())),
+            owner_budget: Cell::new(0),
+            owner_waiting: Cell::new(false),
+            dupes: None,
+            dupes_ask: None,
+            empty: None,
+            scans: None,
+            bulk_ask: None,
         };
         if app.settings.size_mode == SizeMode::Allocated {
             app.sort = SortBy::Alloc;
         }
-        if let Some(p) = start_path {
-            app.start_scan(p, &cc.egui_ctx);
+        if let Some(tg) = start_target {
+            // Show the last saved scan of this target straight away, and
+            // refresh it in the background.
+            let saved = if app.settings.instant_reopen {
+                snapshot::list(&tg.key()).into_iter().next()
+            } else {
+                None
+            };
+            match saved {
+                Some(h) => {
+                    app.target = Some(tg);
+                    app.load_saved(h.file, LoadFor::Startup);
+                }
+                None => app.start_target(tg, false),
+            }
         }
         app
     }
 
     /// Show results now? (With live results off, wait for the scan to finish.)
     fn show_tree(&self) -> bool {
-        self.tree.is_some() && (self.settings.live_results || !self.scanning())
+        self.tree.is_some() && (self.settings.live_results || !self.scanning() || self.background())
+    }
+
+    /// A refresh is running behind the tree on screen.
+    fn background(&self) -> bool {
+        matches!(self.job, Job::Scanning { background: true, .. })
     }
 
     fn busy(&self) -> bool {
@@ -356,6 +560,62 @@ impl App {
         self.largest = None;
         self.ages = None;
         *self.map_cache.borrow_mut() = None;
+        self.owners.borrow_mut().1.clear();
+    }
+
+    /// Forget everything about the view of the old tree.
+    fn reset_view(&mut self) {
+        self.selected = None;
+        self.pending.clear();
+        self.back.clear();
+        self.fwd.clear();
+        self.view_pos.clear();
+        self.restore_row.set(None);
+        self.multi.clear();
+        self.anchor = None;
+        self.invalidate();
+    }
+
+    /// After items were added or removed: move off anything that's gone.
+    fn fix_ids(&mut self) {
+        let Some(t) = &self.tree else { return };
+        let mut cur = self.current;
+        while !t.is_live(cur) {
+            let p = t.nodes.get(cur as usize).map(|n| n.parent).unwrap_or(NONE);
+            if p == NONE {
+                cur = t.root;
+                break;
+            }
+            cur = p;
+        }
+        self.current = cur;
+        if let Some(s) = self.selected {
+            if !t.is_live(s) {
+                self.selected = None;
+            }
+        }
+        self.multi.retain(|&m| t.is_live(m));
+        self.back.retain(|&b| t.is_live(b));
+        self.fwd.retain(|&f| t.is_live(f));
+        let report_gone = self.report.as_ref().map(|r| !t.is_live(r.id)).unwrap_or(false);
+        if report_gone {
+            self.report = None;
+        }
+    }
+
+    /// The items the next action applies to: the ticked set, or the selection.
+    fn selection(&self) -> Vec<u32> {
+        if self.multi.len() > 1 {
+            let mut v: Vec<u32> = self.multi.iter().copied().collect();
+            v.sort_unstable();
+            v
+        } else {
+            self.selected.into_iter().collect()
+        }
+    }
+
+    fn refresh_disk(&mut self) {
+        self.disk = self.tree.as_ref().and_then(|t| platform::disk_space(&t.disk_path()));
     }
 
     fn save_settings(&mut self) {
@@ -396,7 +656,10 @@ impl App {
     }
 
     fn path(&self, id: u32) -> Option<PathBuf> {
-        self.tree.as_ref().map(|t| t.path_of(id))
+        self.tree
+            .as_ref()
+            .map(|t| t.path_of(id))
+            .filter(|p| !p.as_os_str().is_empty())
     }
 
     // ---------- values shown in the size column ----------
@@ -500,6 +763,7 @@ impl App {
                 SortBy::Alloc => na.alloc.cmp(&nb.alloc),
                 SortBy::Files => na.files.cmp(&nb.files),
                 SortBy::Modified => na.modified.cmp(&nb.modified),
+                SortBy::Change => self.change_key(a, na).cmp(&self.change_key(b, nb)),
             };
             if desc {
                 o.reverse()
@@ -507,6 +771,26 @@ impl App {
                 o
             }
         });
+    }
+
+    /// Growth since the compared scan (new items count as all growth).
+    fn change_key(&self, id: u32, n: &Node) -> i128 {
+        match self.change_of(id, n) {
+            Some(Some(d)) => d,
+            Some(None) => n.size as i128,
+            None => 0,
+        }
+    }
+
+    /// None: not comparing. Some(None): new since then. Some(Some(d)): change.
+    fn change_of(&self, id: u32, n: &Node) -> Option<Option<i128>> {
+        let c = self.compare.as_ref()?;
+        let old = c.matched.get(id as usize).copied().unwrap_or(u64::MAX);
+        Some(if old == u64::MAX {
+            None
+        } else {
+            Some(n.size as i128 - old as i128)
+        })
     }
 
     /// Children shown for a folder, after "hide" options and sorting.
@@ -547,57 +831,82 @@ impl App {
 
     // ---------- background jobs ----------
 
-    fn start_scan(&mut self, path: PathBuf, ctx: &egui::Context) {
+    fn start_scan(&mut self, path: PathBuf, _ctx: &egui::Context) {
+        let path = PathBuf::from(platform::normalize(&path.to_string_lossy()));
+        self.start_target(Target::Path(path), false);
+    }
+
+    fn scan_ctx(&self, progress: Arc<Progress>, hardlinks: bool) -> ScanCtx {
+        let mut c = ScanCtx::new(progress, self.cluster, scan::compile_excludes(&self.settings.excludes));
+        c.hardlinks = hardlinks;
+        c
+    }
+
+    /// Scan a folder or pool. With `background`, the tree on screen stays
+    /// until the new one is complete.
+    fn start_target(&mut self, target: Target, background: bool) {
         if self.busy() {
             return;
         }
-        let path = PathBuf::from(platform::normalize(&path.to_string_lossy()));
-        if !path.is_dir() {
-            self.message = Some((format!("Folder not found: {}", path.display()), true));
-            return;
+        match &target {
+            Target::Path(p) => {
+                if !p.is_dir() {
+                    self.message = Some((format!("Folder not found: {}", p.display()), true));
+                    return;
+                }
+            }
+            Target::Pool { roots, .. } => {
+                if !roots.iter().any(|r| r.is_dir()) {
+                    self.message = Some(("None of the pool's drives can be read".into(), true));
+                    return;
+                }
+            }
         }
-        self.path_input = path.display().to_string();
+        let background = background && self.tree.is_some();
+        self.watcher = None;
+        self.path_input = target.label();
         self.message = None;
-        self.tree = None;
-        self.selected = None;
-        self.pending.clear();
-        self.back.clear();
-        self.fwd.clear();
-        self.view_pos.clear();
-        self.restore_row.set(None);
-        self.invalidate();
+        if !background {
+            self.tree = None;
+            self.cached_from = None;
+            self.compare = None;
+            self.reset_view();
+        }
+        self.incoming = None;
 
         let progress = Arc::new(Progress::default());
-        self.cluster = platform::cluster_size(&path);
-        let sctx = Arc::new(ScanCtx {
-            progress: progress.clone(),
-            cluster: self.cluster,
-            excludes: scan::compile_excludes(&self.settings.excludes),
-        });
-        let fast = self.settings.fast_ntfs
-            && self.is_admin
-            && crate::mft::drive_letter(&path).is_some();
+        self.cluster = platform::cluster_size(&target.disk_path());
+        let fast = match &target {
+            Target::Path(p) => self.settings.fast_ntfs && self.is_admin && crate::mft::drive_letter(p).is_some(),
+            Target::Pool { .. } => false,
+        };
+        let sctx = Arc::new(self.scan_ctx(progress.clone(), self.settings.hardlinks_once && !fast));
         let tx = self.tx.clone();
-        let ctx2 = ctx.clone();
-        let p2 = path.clone();
+        let ctx2 = self.egui_ctx.clone();
+        let t2 = target.clone();
         let spawned = std::thread::Builder::new()
             .name("scan".into())
             .stack_size(64 << 20)
             .spawn(move || {
-                scan::run_scan(p2, sctx, fast, move |ev| {
+                let send = move |ev| {
                     let _ = tx.send(Msg::Scan(ev));
                     ctx2.request_repaint();
-                });
+                };
+                match t2 {
+                    Target::Path(p) => scan::run_scan(p, sctx, fast, send),
+                    Target::Pool { name, roots } => scan::run_pool_scan(name, roots, sctx, send),
+                }
             });
         if spawned.is_ok() {
             self.job = Job::Scanning {
                 progress,
                 started: Instant::now(),
                 fast,
+                background,
             };
-            let p = path.display().to_string();
-            self.settings.last_paths = vec![p];
+            self.settings.last_paths = vec![target.to_setting()];
             self.save_settings();
+            self.target = Some(target);
         }
     }
 
@@ -610,17 +919,14 @@ impl App {
             return;
         }
         if id == t.root {
-            let p = t.root_path.clone();
-            self.start_scan(p, ctx);
+            if let Some(tg) = self.target.clone() {
+                self.start_target(tg, true);
+            }
             return;
         }
         let path = t.path_of(id);
         let progress = Arc::new(Progress::default());
-        let sctx = Arc::new(ScanCtx {
-            progress: progress.clone(),
-            cluster: self.cluster,
-            excludes: scan::compile_excludes(&self.settings.excludes),
-        });
+        let sctx = Arc::new(self.scan_ctx(progress.clone(), self.settings.hardlinks_once));
         let tx = self.tx.clone();
         let ctx2 = ctx.clone();
         let spawned = std::thread::Builder::new()
@@ -633,6 +939,257 @@ impl App {
             });
         if spawned.is_ok() {
             self.job = Job::Rescanning { progress };
+        }
+    }
+
+    /// Read a saved scan in the background.
+    fn load_saved(&mut self, file: PathBuf, purpose: LoadFor) {
+        if self.busy() {
+            self.message = Some(("Wait for the current task to finish first".into(), true));
+            return;
+        }
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("load".into())
+            .stack_size(64 << 20)
+            .spawn(move || {
+                let result = snapshot::load(&file).map_err(|e| e.to_string());
+                let _ = tx.send(Msg::Loaded { purpose, result });
+                ctx.request_repaint();
+            });
+        if spawned.is_ok() {
+            self.job = Job::Loading {
+                what: match purpose {
+                    LoadFor::Startup => "Opening the last scan…",
+                    LoadFor::Compare => "Loading the earlier scan…",
+                    LoadFor::Open => "Opening the saved scan…",
+                }
+                .into(),
+            };
+        }
+    }
+
+    /// Put a saved scan on screen.
+    fn show_loaded(&mut self, h: &snapshot::Header, tree: Tree) {
+        self.watcher = None;
+        self.reset_view();
+        self.cluster = platform::cluster_size(&tree.disk_path());
+        self.current = tree.root;
+        self.expanded.clear();
+        self.expanded.insert(tree.root);
+        self.path_input = Target::from_header(h).label();
+        self.tree = Some(tree);
+        self.cached_from = Some(h.created);
+        self.stats = None;
+        self.refresh_disk();
+        self.recompute_compare(true);
+    }
+
+    /// Swap in a finished background refresh, staying in the same folder.
+    fn swap_in(&mut self, new: Tree) {
+        let old_cur = self.tree.as_ref().map(|t| t.path_of(self.current));
+        let old_sel = match (&self.tree, self.selected) {
+            (Some(t), Some(s)) => Some(t.path_of(s)),
+            _ => None,
+        };
+        self.reset_view();
+        let cur = old_cur.and_then(|p| new.find_path(&p)).unwrap_or(new.root);
+        self.selected = old_sel.and_then(|p| new.find_path(&p));
+        self.expanded.clear();
+        let mut a = cur;
+        while a != NONE {
+            self.expanded.insert(a);
+            a = new.nodes[a as usize].parent;
+        }
+        self.current = cur;
+        self.tree = Some(new);
+        self.cached_from = None;
+        self.refresh_disk();
+        self.recompute_compare(true);
+    }
+
+    /// A full scan finished: remember its size, save it, start watching.
+    fn after_full_scan(&mut self) {
+        let Some(t) = &self.tree else { return };
+        let key = snapshot::key_of(t);
+        let root = &t.nodes[t.root as usize];
+        self.baseline.entry(key).or_insert((root.size, root.alloc));
+        if self.settings.save_scans {
+            self.save_now(false);
+        }
+        self.start_watcher();
+    }
+
+    fn save_now(&mut self, manual: bool) {
+        let Some(t) = &self.tree else { return };
+        let key = snapshot::key_of(t);
+        let created = now_secs();
+        let bytes = snapshot::to_bytes(t, created);
+        let keep = self.settings.keep_scans;
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let _ = std::thread::Builder::new().name("save".into()).spawn(move || {
+            let r = snapshot::save_bytes(&key, created, &bytes, keep).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Saved(r, manual));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_watcher(&mut self) {
+        self.watcher = None;
+        if !self.settings.watch_changes || self.cached_from.is_some() {
+            return;
+        }
+        let Some(t) = &self.tree else { return };
+        let roots = if t.is_pool() { t.roots.clone() } else { vec![t.root_path.clone()] };
+        let c = Arc::new(self.scan_ctx(Arc::new(Progress::default()), false));
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        self.watcher = watch::start(roots, c, move |m| {
+            let _ = tx.send(Msg::Watch(m));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Apply changes the watcher saw on disk.
+    fn apply_changes(&mut self, list: Vec<watch::Change>) {
+        let Some(t) = self.tree.as_mut() else { return };
+        let mut any = false;
+        for c in list {
+            match (t.find_path(&c.path), c.entry) {
+                (Some(id), None) => {
+                    if !t.is_protected(id) {
+                        t.remove(id);
+                        any = true;
+                    }
+                }
+                (Some(id), Some(raw)) => {
+                    let (is_dir, attrs, size, alloc, modified) = {
+                        let n = &t.nodes[id as usize];
+                        (n.is_dir, n.attrs, n.size, n.alloc, n.modified)
+                    };
+                    if is_dir && raw.is_dir {
+                        // Contents are reported one by one.
+                    } else if !is_dir && !raw.is_dir {
+                        if attrs & scan::ATTR_HARDLINK == 0
+                            && (size != raw.size || alloc != raw.alloc || modified != raw.modified)
+                        {
+                            t.update_file(id, raw.size, raw.alloc, raw.modified, raw.attrs);
+                            any = true;
+                        }
+                    } else if !t.is_protected(id) {
+                        let parent = t.nodes[id as usize].parent;
+                        t.remove(id);
+                        t.add_child(parent, raw);
+                        any = true;
+                    }
+                }
+                (None, Some(raw)) => {
+                    if let Some(pid) = c.path.parent().and_then(|pp| t.find_path(pp)) {
+                        if t.nodes[pid as usize].is_dir {
+                            t.add_child(pid, raw);
+                            any = true;
+                        }
+                    }
+                }
+                (None, None) => {}
+            }
+        }
+        if any {
+            self.fix_ids();
+            self.invalidate();
+            self.refresh_disk();
+        }
+    }
+
+    /// Items deleted or moved elsewhere: take them out of the tree.
+    fn remove_paths(&mut self, paths: &[PathBuf]) {
+        let Some(t) = self.tree.as_mut() else { return };
+        for p in paths {
+            if let Some(id) = t.find_path(p) {
+                if !t.is_protected(id) {
+                    t.remove(id);
+                }
+            }
+        }
+        self.fix_ids();
+        self.invalidate();
+        self.refresh_disk();
+    }
+
+    fn recompute_compare(&mut self, force: bool) {
+        let (Some(t), Some(c)) = (&self.tree, self.compare.as_mut()) else { return };
+        if !force && (c.gen == t.generation || c.computed.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        let (m, g) = snapshot::match_old(&c.old, t);
+        c.matched = m;
+        c.gone = g;
+        c.gen = t.generation;
+        c.computed = Instant::now();
+    }
+
+    /// Delete or move several items in the background.
+    fn start_bulk(&mut self, ids: Vec<u32>, op: BulkOp) {
+        if self.busy() {
+            return;
+        }
+        let Some(t) = &self.tree else { return };
+        let set: HashSet<u32> = ids.iter().copied().collect();
+        let items: Vec<(PathBuf, bool, u64)> = ids
+            .iter()
+            .copied()
+            .filter(|&id| {
+                if t.is_protected(id) {
+                    return false;
+                }
+                // Skip items inside another chosen folder.
+                let mut p = t.nodes[id as usize].parent;
+                while p != NONE {
+                    if set.contains(&p) {
+                        return false;
+                    }
+                    p = t.nodes[p as usize].parent;
+                }
+                true
+            })
+            .map(|id| {
+                let n = &t.nodes[id as usize];
+                (t.path_of(id), n.is_dir, n.size)
+            })
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        let label = match &op {
+            BulkOp::Delete(_) => format!("Deleting {} items…", items.len()),
+            BulkOp::Move(d) => format!("Moving {} items to {}…", items.len(), d.display()),
+        };
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let spawned = std::thread::Builder::new().name("bulk".into()).spawn(move || {
+            let mut ok = Vec::new();
+            let mut failed = Vec::new();
+            for (p, is_dir, size) in items {
+                let r = match &op {
+                    BulkOp::Delete(permanent) => crate::unlock::delete(&p, is_dir, *permanent),
+                    BulkOp::Move(dest) => fileops::move_into(&p, dest).map(|_| ()),
+                };
+                match r {
+                    Ok(()) => ok.push((p, size)),
+                    Err(e) => failed.push((p, e)),
+                }
+            }
+            let moved_to = match op {
+                BulkOp::Move(d) => Some(d),
+                BulkOp::Delete(_) => None,
+            };
+            let _ = tx.send(Msg::Bulk { ok, failed, moved_to });
+            ctx.request_repaint();
+        });
+        if spawned.is_ok() {
+            self.job = Job::Bulk { label };
         }
     }
 
@@ -692,7 +1249,11 @@ impl App {
             changed = true;
             match msg {
                 Msg::Scan(ScanEvent::Root { tree, pending }) => {
-                    self.disk = platform::disk_space(&tree.root_path);
+                    if self.background() {
+                        self.incoming = Some(tree);
+                        continue;
+                    }
+                    self.disk = platform::disk_space(&tree.disk_path());
                     self.current = tree.root;
                     self.expanded.clear();
                     self.expanded.insert(tree.root);
@@ -700,6 +1261,12 @@ impl App {
                     self.tree = Some(tree);
                 }
                 Msg::Scan(ScanEvent::Dir { node, children }) => {
+                    if self.background() {
+                        if let Some(t) = self.incoming.as_mut() {
+                            t.replace(node, children);
+                        }
+                        continue;
+                    }
                     let new = match self.tree.as_mut() {
                         Some(t) => t.replace(node, children),
                         None => continue,
@@ -708,29 +1275,45 @@ impl App {
                     self.remap(node, new);
                 }
                 Msg::Scan(ScanEvent::Done { secs, fast, note }) => {
-                    if let Job::Scanning { progress, .. } = &self.job {
+                    let mut cancelled = false;
+                    let mut background = false;
+                    if let Job::Scanning { progress, background: bg, .. } = &self.job {
+                        cancelled = progress.cancel.load(Ordering::Relaxed);
+                        background = *bg;
                         self.stats = Some(ScanStats {
                             files: progress.files.load(Ordering::Relaxed),
                             dirs: progress.dirs.load(Ordering::Relaxed),
                             errors: progress.errors.load(Ordering::Relaxed),
                             secs,
-                            cancelled: progress.cancel.load(Ordering::Relaxed),
+                            cancelled,
                             fast,
                         });
                     }
                     self.pending.clear();
                     self.job = Job::Idle;
+                    if background {
+                        match self.incoming.take() {
+                            Some(t) if !cancelled => {
+                                self.swap_in(t);
+                                self.message = Some(("Updated to the latest scan".into(), false));
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Some(n) = note {
                         self.message = Some((n, false));
                     }
                     self.drives = load_drives(&self.settings);
+                    if !cancelled {
+                        self.after_full_scan();
+                    }
                 }
                 Msg::Rescanned { node, children } => {
                     if let Some(t) = self.tree.as_mut() {
                         let new = t.replace(node, children);
-                        self.disk = platform::disk_space(&t.root_path);
                         self.remap(node, new);
                     }
+                    self.refresh_disk();
                     self.job = Job::Idle;
                     self.message = Some(("Folder rescanned".into(), false));
                 }
@@ -738,31 +1321,13 @@ impl App {
                     match result {
                         Ok(()) => {
                             if let Some(t) = self.tree.as_mut() {
-                                let parent = t.nodes[node as usize].parent;
                                 let freed = t.nodes[node as usize].size;
-                                if t.is_ancestor_or_self(node, self.current) {
-                                    self.current = parent;
-                                }
-                                if let Some(s) = self.selected {
-                                    if t.is_ancestor_or_self(node, s) {
-                                        self.selected = None;
-                                    }
-                                }
                                 t.remove(node);
-                                self.disk = platform::disk_space(&t.root_path);
-                                let live: Vec<u32> = self
-                                    .back
-                                    .iter()
-                                    .copied()
-                                    .filter(|&b| t.is_live(b))
-                                    .collect();
-                                self.back = live;
                                 self.fwd.clear();
-                                self.message = Some((
-                                    format!("Deleted, {} freed", fmt::size(freed)),
-                                    false,
-                                ));
+                                self.message = Some((format!("Deleted, {} freed", fmt::size(freed)), false));
                             }
+                            self.fix_ids();
+                            self.refresh_disk();
                         }
                         Err(e) => {
                             self.message = Some((
@@ -773,6 +1338,87 @@ impl App {
                     }
                     self.job = Job::Idle;
                 }
+                Msg::Watch(WatchMsg::Changes(list)) => {
+                    if self.cached_from.is_none() && !self.scanning() && self.incoming.is_none() {
+                        self.apply_changes(list);
+                    }
+                }
+                Msg::Watch(WatchMsg::Overflow) => {
+                    self.message = Some((
+                        "Lots of changes at once; some may be missing. Refresh to be sure.".into(),
+                        false,
+                    ));
+                }
+                Msg::Watch(WatchMsg::Stopped(m)) => {
+                    self.watcher = None;
+                    self.message = Some((m, false));
+                }
+                Msg::Loaded { purpose, result } => {
+                    if matches!(self.job, Job::Loading { .. }) {
+                        self.job = Job::Idle;
+                    }
+                    match (purpose, result) {
+                        (LoadFor::Startup, Ok((h, tree))) => {
+                            self.show_loaded(&h, tree);
+                            if let Some(tg) = self.target.clone() {
+                                self.start_target(tg, true);
+                            }
+                        }
+                        (LoadFor::Startup, Err(_)) => {
+                            if let Some(tg) = self.target.clone() {
+                                self.start_target(tg, false);
+                            }
+                        }
+                        (LoadFor::Open, Ok((h, tree))) => {
+                            self.compare = None;
+                            self.target = Some(Target::from_header(&h));
+                            self.show_loaded(&h, tree);
+                        }
+                        (LoadFor::Compare, Ok((h, old))) => {
+                            self.compare = Some(CompareState {
+                                old,
+                                created: h.created,
+                                matched: Vec::new(),
+                                gone: 0,
+                                gen: 0,
+                                computed: Instant::now(),
+                            });
+                            self.recompute_compare(true);
+                            self.vtab = VTab::Details;
+                            self.sort = SortBy::Change;
+                            self.sort_desc = true;
+                        }
+                        (_, Err(e)) => {
+                            self.message = Some((format!("Couldn't open the saved scan: {e}"), true));
+                        }
+                    }
+                }
+                Msg::Bulk { ok, failed, moved_to } => {
+                    self.job = Job::Idle;
+                    let freed: u64 = ok.iter().map(|(_, s)| *s).sum();
+                    let paths: Vec<PathBuf> = ok.iter().map(|(p, _)| p.clone()).collect();
+                    self.remove_paths(&paths);
+                    self.multi.clear();
+                    let mut m = match &moved_to {
+                        Some(d) => format!("Moved {} items ({}) to {}", ok.len(), fmt::size(freed), d.display()),
+                        None => format!("Deleted {} items, {} freed", ok.len(), fmt::size(freed)),
+                    };
+                    if let Some((p, e)) = failed.first() {
+                        m.push_str(&format!(" · {} failed, e.g. {}: {e}", failed.len(), p.display()));
+                    }
+                    self.message = Some((m, !failed.is_empty()));
+                }
+                Msg::Saved(r, manual) => match r {
+                    Ok(_) => {
+                        if manual {
+                            self.message = Some(("Scan saved".into(), false));
+                        }
+                        if let Some(v) = self.scans.as_mut() {
+                            v.refresh();
+                        }
+                    }
+                    Err(e) => self.message = Some((format!("Couldn't save the scan: {e}"), true)),
+                },
             }
         }
         if changed {
@@ -930,6 +1576,8 @@ impl App {
         };
         let came_from = self.current;
         self.view_pos.insert(came_from, (row, self.selected));
+        self.multi.clear();
+        self.anchor = None;
         self.current = id;
         let (row, sel) = self.view_pos.get(&id).copied().unwrap_or((0, None));
         self.selected = sel;
@@ -960,7 +1608,110 @@ impl App {
 
     fn apply(&mut self, a: Action, ctx: &egui::Context) {
         match a {
-            Action::Select(id) => self.selected = Some(id),
+            Action::Select(id) => {
+                self.selected = Some(id);
+                self.multi.clear();
+                self.anchor = Some(id);
+            }
+            Action::Click { id, ctrl, shift } => {
+                let rows = self.last_rows.borrow().clone();
+                let range = match (shift, self.anchor) {
+                    (true, Some(a)) => match (rows.iter().position(|&r| r == a), rows.iter().position(|&r| r == id)) {
+                        (Some(i), Some(j)) => Some((i.min(j), i.max(j))),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((lo, hi)) = range {
+                    self.multi = rows[lo..=hi].iter().copied().collect();
+                    self.selected = Some(id);
+                } else if ctrl {
+                    if self.multi.is_empty() {
+                        if let Some(s) = self.selected {
+                            self.multi.insert(s);
+                        }
+                    }
+                    if !self.multi.insert(id) {
+                        self.multi.remove(&id);
+                    }
+                    self.selected = Some(id);
+                    self.anchor = Some(id);
+                } else {
+                    self.multi.clear();
+                    self.selected = Some(id);
+                    self.anchor = Some(id);
+                }
+            }
+            Action::SelectAll => {
+                self.multi = self.last_rows.borrow().iter().copied().collect();
+            }
+            Action::ClearSelection => {
+                self.multi.clear();
+            }
+            Action::AskBulk(permanent) => {
+                let ids = self.selection();
+                if !ids.is_empty() && !self.busy() {
+                    if ids.len() == 1 {
+                        let protected = self.tree.as_ref().map(|t| t.is_protected(ids[0])).unwrap_or(true);
+                        if !protected {
+                            self.pending_delete = Some(PendingDelete { node: ids[0], permanent });
+                        }
+                    } else {
+                        self.bulk_ask = Some(BulkAsk { ids, permanent });
+                    }
+                }
+            }
+            Action::MoveSelection => {
+                let ids = self.selection();
+                if !ids.is_empty() && !self.busy() {
+                    if let Some(dest) = rfd::FileDialog::new().set_title("Move to folder").pick_folder() {
+                        self.start_bulk(ids, BulkOp::Move(dest));
+                    }
+                }
+            }
+            Action::CopyPaths => {
+                if let Some(t) = &self.tree {
+                    let ids = self.selection();
+                    let text: Vec<String> = ids.iter().map(|&i| t.path_of(i).display().to_string()).collect();
+                    let n = text.len();
+                    ctx.output_mut(|o| o.copied_text = text.join("\r\n"));
+                    self.message = Some((format!("Copied {n} paths"), false));
+                }
+            }
+            Action::ScanPool(name, roots) => self.start_target(Target::Pool { name, roots }, false),
+            Action::FindDuplicates => {
+                if self.tree.is_some() {
+                    self.dupes_ask = Some("1".into());
+                }
+            }
+            Action::FindDuplicatesIn(id) => {
+                if self.tree.is_some() {
+                    self.go_to(id);
+                    self.dupes_ask = Some("1".into());
+                }
+            }
+            Action::MoveOne(id) => {
+                if !self.busy() {
+                    if let Some(dest) = rfd::FileDialog::new().set_title("Move to folder").pick_folder() {
+                        self.start_bulk(vec![id], BulkOp::Move(dest));
+                    }
+                }
+            }
+            Action::FindEmpty => self.open_empty(ctx),
+            Action::OpenScans => {
+                let (key, label) = match &self.tree {
+                    Some(t) => (Some(snapshot::key_of(t)), t.display_path(t.root)),
+                    None => (None, String::new()),
+                };
+                self.scans = Some(ScansView::new(key, label, self.tree.is_some()));
+            }
+            Action::SaveScan => self.save_now(true),
+            Action::StopCompare => {
+                self.compare = None;
+                if self.sort == SortBy::Change {
+                    self.sort = SortBy::Size;
+                }
+            }
             Action::Navigate(id) => self.go_to(id),
             Action::Back => {
                 if let Some(b) = self.back.pop() {
@@ -1015,21 +1766,21 @@ impl App {
                 }
             }
             Action::Rescan(id) => self.start_rescan(id, ctx),
-            Action::RefreshAll => {
-                if let Some(t) = &self.tree {
-                    let p = t.root_path.clone();
-                    self.start_scan(p, ctx);
-                } else {
+            Action::RefreshAll => match self.target.clone() {
+                Some(tg) if self.tree.is_some() => self.start_target(tg, true),
+                _ => {
                     let p = PathBuf::from(self.path_input.trim());
                     self.start_scan(p, ctx);
                 }
-            }
+            },
             Action::RemoveScan => {
                 if !self.busy() {
                     self.tree = None;
                     self.stats = None;
-                    self.selected = None;
-                    self.invalidate();
+                    self.watcher = None;
+                    self.compare = None;
+                    self.cached_from = None;
+                    self.reset_view();
                 }
             }
             Action::ScanHere(id) => {
@@ -1049,7 +1800,7 @@ impl App {
                 }
             }
             Action::AskDelete(id, permanent) => {
-                let is_root = self.tree.as_ref().map(|t| t.root == id).unwrap_or(true);
+                let is_root = self.tree.as_ref().map(|t| t.is_protected(id)).unwrap_or(true);
                 if !self.busy() && !is_root {
                     self.pending_delete = Some(PendingDelete { node: id, permanent });
                     self.selected = Some(id);
@@ -1124,7 +1875,8 @@ impl App {
                     self.message = Some(("The Recycle Bin is already empty".into(), false));
                 }
             }
-            Action::Export => self.export_csv(),
+            Action::Export(ExportKind::Csv) => self.export_csv(),
+            Action::Export(kind) => self.export_report(kind),
             Action::CopyList => {
                 let text = self.list_as_text('\t');
                 ctx.output_mut(|o| o.copied_text = text);
@@ -1449,12 +2201,27 @@ impl App {
         });
         group(ui, &p, "Scan result", |ui| {
             if big_button(ui, &p, glyph::EXPORT, p.accent, "Export CSV", has_tree, false).clicked() {
-                acts.push(Action::Export);
+                acts.push(Action::Export(ExportKind::Csv));
             }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                if small_button(ui, &p, glyph::TABLE, p.ok, "Excel", has_tree, false).clicked() {
+                    acts.push(Action::Export(ExportKind::Excel));
+                }
+                if small_button(ui, &p, glyph::GLOBE, p.accent, "HTML report", has_tree, false).clicked() {
+                    acts.push(Action::Export(ExportKind::Html));
+                }
+                if small_button(ui, &p, glyph::HISTORY, p.accent, "Saved scans", true, false).clicked() {
+                    acts.push(Action::OpenScans);
+                }
+            });
         });
         group(ui, &p, "Tools", |ui| {
             if big_button(ui, &p, glyph::BROOM, p.ok, "Cleanup", true, false).clicked() {
                 acts.push(Action::OpenCleanup);
+            }
+            if big_button(ui, &p, glyph::COPY, p.warn, "Duplicates", has_tree && !busy, false).clicked() {
+                acts.push(Action::FindDuplicates);
             }
             if big_button(ui, &p, glyph::SETTINGS, p.muted, "Options", true, false).clicked() {
                 acts.push(Action::OpenOptions);
@@ -1492,7 +2259,15 @@ impl App {
                 acts.push(Action::FilterExt(String::new()));
             }
             if big_button(ui, &p, glyph::EXPORT, p.accent, "Export CSV", has_tree, false).clicked() {
-                acts.push(Action::Export);
+                acts.push(Action::Export(ExportKind::Csv));
+            }
+        });
+        group(ui, &p, "Saved scans", |ui| {
+            if big_button(ui, &p, glyph::HISTORY, p.accent, "Save scan", has_tree && self.cached_from.is_none(), false).clicked() {
+                acts.push(Action::SaveScan);
+            }
+            if big_button(ui, &p, glyph::COMPARE, p.warn, "Compare with earlier", has_tree, self.compare.is_some()).clicked() {
+                acts.push(Action::OpenScans);
             }
         });
         group(ui, &p, "Access", |ui| {
@@ -1518,6 +2293,19 @@ impl App {
             }
             if big_button(ui, &p, glyph::APPS, p.red, "Remove unused apps", true, false).clicked() {
                 platform::open_apps_settings();
+            }
+        });
+        let has_tree = self.tree.is_some();
+        let busy = self.busy();
+        group(ui, &p, "Find", |ui| {
+            if big_button(ui, &p, glyph::COPY, p.warn, "Duplicate files", has_tree && !busy, false).clicked() {
+                acts.push(Action::FindDuplicates);
+            }
+            if big_button(ui, &p, glyph::FOLDER, p.folder, "Empty folders", has_tree && !busy, false).clicked() {
+                acts.push(Action::FindEmpty);
+            }
+            if big_button(ui, &p, glyph::COMPARE, p.accent, "Saved scans", true, self.compare.is_some()).clicked() {
+                acts.push(Action::OpenScans);
             }
         });
         group(ui, &p, "System tools", |ui| {
@@ -1555,6 +2343,7 @@ impl App {
                 ui.checkbox(&mut s.show_drives, "Drive list");
                 ui.checkbox(&mut s.show_status, "Status bar");
                 ui.checkbox(&mut s.compact, "Compact rows");
+                ui.checkbox(&mut s.show_owner, "Owner column");
             });
             ui.add_space(10.0);
             ui.vertical(|ui| {
@@ -1604,10 +2393,16 @@ impl App {
         let sel = self.selected;
         let has = sel.is_some();
         let id = sel.unwrap_or(self.current);
-        let is_root = self.tree.as_ref().map(|t| t.root == id).unwrap_or(true);
+        let is_root = self.tree.as_ref().map(|t| t.is_protected(id)).unwrap_or(true);
         group(ui, &p, "Export", |ui| {
             if big_button(ui, &p, glyph::EXPORT, p.accent, "Export details", self.tree.is_some(), false).clicked() {
-                acts.push(Action::Export);
+                acts.push(Action::Export(ExportKind::Csv));
+            }
+            if big_button(ui, &p, glyph::TABLE, p.ok, "Excel", self.tree.is_some(), false).clicked() {
+                acts.push(Action::Export(ExportKind::Excel));
+            }
+            if big_button(ui, &p, glyph::GLOBE, p.accent, "HTML report", self.tree.is_some(), false).clicked() {
+                acts.push(Action::Export(ExportKind::Html));
             }
             if big_button(ui, &p, glyph::COPY, p.accent, "Copy list", self.tree.is_some(), false).clicked() {
                 acts.push(Action::CopyList);
@@ -1617,8 +2412,12 @@ impl App {
             }
         });
         group(ui, &p, "Organise", |ui| {
-            if big_button(ui, &p, glyph::DELETE, p.red, "Delete", has && !is_root, false).clicked() {
-                acts.push(Action::AskDelete(id, false));
+            let many = self.multi.len() > 1;
+            if big_button(ui, &p, glyph::DELETE, p.red, "Delete", (has && !is_root) || many, false).clicked() {
+                acts.push(Action::AskBulk(false));
+            }
+            if big_button(ui, &p, glyph::MOVE, p.accent, "Move to…", (has && !is_root) || many, false).clicked() {
+                acts.push(Action::MoveSelection);
             }
             if big_button(ui, &p, glyph::UNLOCK, p.warn, "Unlock", has, false).clicked() {
                 acts.push(Action::Unlock(id, UnlockMode::Unlock));
@@ -1708,6 +2507,16 @@ impl App {
                         .width(64.0)
                         .show_ui(ui, |ui| {
                             for d in &self.drives {
+                                if d.is_pool()
+                                    && ui
+                                        .selectable_label(false, format!("{}  (all: {})", d.name, d.letters()))
+                                        .clicked()
+                                {
+                                    acts.push(Action::ScanPool(
+                                        d.name.clone(),
+                                        d.members.iter().map(|m| PathBuf::from(&m.root)).collect(),
+                                    ));
+                                }
                                 for m in &d.members {
                                     let label = if d.is_pool() {
                                         format!("{}  {}  ({} free)", m.root, d.name, fmt::size(d.free))
@@ -1842,11 +2651,13 @@ impl App {
                         ));
                         ui.separator();
                     }
+                    self.since_opened(ui);
                     match &self.job {
                         Job::Scanning {
                             progress,
                             started,
                             fast,
+                            background,
                         } => {
                             ui.spinner();
                             let f = progress.files.load(Ordering::Relaxed);
@@ -1859,7 +2670,8 @@ impl App {
                                 );
                             }
                             ui.label(format!(
-                                "Scanning… {} files · {:.1} s{mode}",
+                                "{}… {} files · {:.1} s{mode}",
+                                if *background { "Refreshing" } else { "Scanning" },
                                 fmt::count(f),
                                 started.elapsed().as_secs_f32()
                             ));
@@ -1880,6 +2692,10 @@ impl App {
                         Job::Deleting { name } => {
                             ui.spinner();
                             ui.label(format!("Deleting {name}…"));
+                        }
+                        Job::Loading { what } | Job::Bulk { label: what } => {
+                            ui.spinner();
+                            ui.label(what.as_str());
                         }
                         Job::Idle => {
                             if let Some(s) = &self.stats {
@@ -1918,9 +2734,163 @@ impl App {
                         if self.is_admin {
                             ui.label(RichText::new("Administrator").color(p.accent));
                         }
+                        if self.watcher.is_some() {
+                            icon(ui, glyph::EYE, 12.0, p.ok)
+                                .on_hover_text("Watching for changes: the results update by themselves");
+                        }
                     });
                 });
             });
+    }
+
+    /// "Freed since opened": how much smaller the scanned folder is now
+    /// than at its first full scan after Flash Size was opened.
+    fn since_opened(&self, ui: &mut egui::Ui) {
+        let p = self.pal;
+        let Some(t) = &self.tree else { return };
+        if self.cached_from.is_some() {
+            return;
+        }
+        let Some(&(bs, ba)) = self.baseline.get(&snapshot::key_of(t)) else { return };
+        let root = &t.nodes[t.root as usize];
+        let (now, base) = if self.settings.size_mode == SizeMode::Allocated {
+            (root.alloc, ba)
+        } else {
+            (root.size, bs)
+        };
+        let r = if now < base {
+            ui.label(
+                RichText::new(format!("Freed since opened: {}", fmt::size(base - now)))
+                    .color(p.ok)
+                    .font(theme::bold_font(12.0)),
+            )
+        } else if now > base {
+            ui.label(RichText::new(format!("Grown since opened: {}", fmt::size(now - base))).color(p.warn))
+        } else {
+            ui.label(RichText::new("Freed since opened: 0 B").color(p.muted))
+        };
+        r.on_hover_text(format!(
+            "{} was {} when first scanned after Flash Size opened, and is {} now.",
+            t.display_path(t.root),
+            fmt::size(base),
+            fmt::size(now)
+        ));
+        ui.separator();
+    }
+
+    /// Clickable path: folders above the scan (click to scan them) and
+    /// folders down to the current one (click to go there).
+    fn breadcrumbs(&self, ui: &mut egui::Ui, t: &Tree, acts: &mut Vec<Action>) {
+        let p = self.pal;
+        let mut chain = Vec::new();
+        let mut c = self.current;
+        while c != NONE {
+            chain.push(c);
+            c = t.nodes[c as usize].parent;
+        }
+        chain.reverse();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let sep = |ui: &mut egui::Ui| {
+                ui.label(RichText::new(glyph::CHEVRON_RIGHT.to_string()).font(icon_font(8.0)).color(p.muted));
+            };
+            let crumb = |ui: &mut egui::Ui, text: String, col: Color32, bold: bool| -> egui::Response {
+                let f = if bold { theme::bold_font(12.5) } else { FontId::proportional(12.5) };
+                ui.add(egui::Button::new(RichText::new(text).font(f).color(col)).frame(false))
+            };
+            if !t.is_pool() {
+                let mut ups: Vec<PathBuf> = Vec::new();
+                let mut up = t.root_path.parent();
+                while let Some(u) = up {
+                    ups.push(u.to_path_buf());
+                    up = u.parent();
+                }
+                ups.reverse();
+                for u in ups {
+                    let label = u
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| u.display().to_string());
+                    if crumb(ui, label, p.muted, false)
+                        .on_hover_text(format!("Scan {}", u.display()))
+                        .clicked()
+                    {
+                        acts.push(Action::ScanPath(u.clone()));
+                    }
+                    sep(ui);
+                }
+            }
+            let n = chain.len();
+            for (i, &id) in chain.iter().enumerate() {
+                let last = i + 1 == n;
+                let label = if id == t.root {
+                    if t.is_pool() {
+                        t.nodes[id as usize].name.clone()
+                    } else {
+                        t.root_path
+                            .file_name()
+                            .map(|x| x.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| t.root_path.display().to_string())
+                    }
+                } else {
+                    t.nodes[id as usize].name.clone()
+                };
+                let r = crumb(ui, label, if last { p.text } else { p.accent }, last);
+                if r.clicked() && !last {
+                    acts.push(Action::Navigate(id));
+                }
+                if !last {
+                    sep(ui);
+                }
+            }
+        });
+    }
+
+    /// Notes above the views: comparing, or showing a saved scan.
+    fn banners(&self, ui: &mut egui::Ui, t: &Tree, acts: &mut Vec<Action>) {
+        let p = self.pal;
+        let banner = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+            egui::Frame::none()
+                .fill(p.card)
+                .rounding(6.0)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .inner_margin(egui::Margin::symmetric(10.0, 5.0))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| add(ui));
+                });
+            ui.add_space(4.0);
+        };
+        if let Some(d) = self.cached_from {
+            banner(ui, &mut |ui: &mut egui::Ui| {
+                icon(ui, glyph::HISTORY, 14.0, p.accent);
+                ui.label(format!("Showing the saved scan from {}.", fmt::date(d)));
+                if self.background() {
+                    ui.spinner();
+                    ui.label(RichText::new("Getting the latest…").color(p.muted));
+                } else if !self.busy() && ui.link("Scan again").clicked() {
+                    acts.push(Action::RefreshAll);
+                }
+            });
+        }
+        if let Some(c) = &self.compare {
+            let now = t.nodes[t.root as usize].size;
+            let then = c.old.nodes[c.old.root as usize].size;
+            let d = now as i128 - then as i128;
+            banner(ui, &mut |ui: &mut egui::Ui| {
+                icon(ui, glyph::COMPARE, 14.0, p.warn);
+                ui.label(format!("Comparing with the scan from {}:", fmt::date(c.created)));
+                ui.label(RichText::new(format!("{} then, {} now", fmt::size(then), fmt::size(now))).color(p.muted));
+                let (txt, col) = delta_text(Some(d), &p);
+                ui.label(RichText::new(txt).color(col).font(theme::bold_font(12.5)));
+                if c.gone > 0 {
+                    ui.label(RichText::new(format!("· {} in items removed since", fmt::size(c.gone))).color(p.muted));
+                }
+                if ui.link("Stop comparing").clicked() {
+                    acts.push(Action::StopCompare);
+                }
+            });
+        }
     }
 
     // ---------- left side: folder tree and drives ----------
@@ -2068,11 +3038,7 @@ impl App {
             icon_font(14.0),
             if id == t.root { p.file } else { p.folder },
         );
-        let name = if id == t.root {
-            t.root_path.display().to_string()
-        } else {
-            n.name.clone()
-        };
+        let name = if id == t.root { t.display_path(id) } else { n.name.clone() };
         let nfont = if bold { theme::bold_font(12.5) } else { font.clone() };
         painter.text(
             pos2(x0 + 14.0 + size_w + 28.0, cy),
@@ -2175,6 +3141,16 @@ impl App {
                             if toggled || name.clicked() {
                                 acts.push(Action::TogglePool(d.key.clone()));
                             }
+                            if ui
+                                .small_button("Scan all")
+                                .on_hover_text("Scan every drive letter of this pool together, as one tree")
+                                .clicked()
+                            {
+                                acts.push(Action::ScanPool(
+                                    d.name.clone(),
+                                    d.members.iter().map(|m| PathBuf::from(&m.root)).collect(),
+                                ));
+                            }
                         });
                     } else {
                         ui.horizontal(|ui| {
@@ -2231,6 +3207,15 @@ impl App {
                 ui.close_menu();
             }
         };
+        let many = self.multi.len() > 1 && self.multi.contains(&id);
+        if many {
+            let k = self.multi.len();
+            entry(ui, glyph::DELETE, p.red, &format!("Move {k} items to Recycle Bin"), Action::AskBulk(false));
+            entry(ui, glyph::DELETE, p.red, &format!("Delete {k} items permanently…"), Action::AskBulk(true));
+            entry(ui, glyph::MOVE, p.accent, &format!("Move {k} items to…"), Action::MoveSelection);
+            entry(ui, glyph::COPY, p.accent, &format!("Copy {k} paths"), Action::CopyPaths);
+            ui.separator();
+        }
         if n.is_dir {
             entry(ui, glyph::FOLDER_OPEN, p.folder, "Open here", Action::Navigate(id));
         }
@@ -2244,9 +3229,13 @@ impl App {
             entry(ui, glyph::REFRESH, p.accent, "Rescan this folder", Action::Rescan(id));
             entry(ui, glyph::SEARCH, p.ok, "Scan from here", Action::ScanHere(id));
         }
-        if n.parent != NONE {
+        if n.is_dir && !many {
+            entry(ui, glyph::COPY, p.warn, "Find duplicates in here…", Action::FindDuplicatesIn(id));
+        }
+        if !t.is_protected(id) && !many {
             ui.separator();
             entry(ui, glyph::UNLOCK, p.warn, "Unlock…", Action::Unlock(id, UnlockMode::Unlock));
+            entry(ui, glyph::MOVE, p.accent, "Move to…", Action::MoveOne(id));
             entry(ui, glyph::DELETE, p.red, "Move to Recycle Bin", Action::AskDelete(id, false));
             entry(ui, glyph::DELETE, p.red, "Delete permanently…", Action::AskDelete(id, true));
             entry(
@@ -2299,6 +3288,10 @@ impl App {
                     self.welcome(ui);
                     return;
                 }
+                if let Some(t) = &self.tree {
+                    self.banners(ui, t, acts);
+                    self.breadcrumbs(ui, t, acts);
+                }
                 self.view_tabs(ui, acts);
                 ui.separator();
                 match self.vtab {
@@ -2316,10 +3309,16 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.28);
             match &self.job {
+                Job::Loading { what } => {
+                    ui.spinner();
+                    ui.add_space(8.0);
+                    ui.heading(what.as_str());
+                }
                 Job::Scanning {
                     progress,
                     started,
                     fast,
+                    ..
                 } => {
                     ui.spinner();
                     ui.add_space(8.0);
@@ -2410,6 +3409,51 @@ impl App {
         }
         let rh = theme::row_h(self.settings.compact);
         let base = self.weight(&t.nodes[self.current as usize]).max(1);
+        *self.last_rows.borrow_mut() = rows.clone();
+        let comparing = self.compare.is_some();
+        let owners = self.settings.show_owner;
+        if self.multi.len() > 1 {
+            let mut total = 0u64;
+            for &m in &self.multi {
+                if let Some(n) = t.nodes.get(m as usize) {
+                    total += n.size;
+                }
+            }
+            egui::Frame::none()
+                .fill(p.sel)
+                .rounding(6.0)
+                .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("{} selected · {}", self.multi.len(), fmt::size(total)))
+                                .font(theme::bold_font(12.5)),
+                        );
+                        ui.separator();
+                        let busy = self.busy();
+                        if ui.add_enabled(!busy, egui::Button::new("Move to Recycle Bin")).clicked() {
+                            acts.push(Action::AskBulk(false));
+                        }
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(RichText::new("Delete permanently…").color(p.red)))
+                            .clicked()
+                        {
+                            acts.push(Action::AskBulk(true));
+                        }
+                        if ui.add_enabled(!busy, egui::Button::new("Move to…")).clicked() {
+                            acts.push(Action::MoveSelection);
+                        }
+                        if ui.button("Copy paths").clicked() {
+                            acts.push(Action::CopyPaths);
+                        }
+                        if ui.button("Clear").clicked() {
+                            acts.push(Action::ClearSelection);
+                        }
+                        ui.label(RichText::new("Ctrl+click to add · Shift+click for a range").color(p.muted).size(11.0));
+                    });
+                });
+            ui.add_space(2.0);
+        }
         ui.push_id("details_table", |ui| {
             let mut tb = TableBuilder::new(ui)
                 .striped(true)
@@ -2426,13 +3470,19 @@ impl App {
             if searching {
                 tb = tb.column(Column::initial(240.0).at_least(80.0).clip(true));
             }
+            tb = tb.column(Column::initial(90.0).clip(true));
+            if comparing {
+                tb = tb.column(Column::initial(90.0).clip(true));
+            }
             tb = tb
-                .column(Column::initial(90.0).clip(true))
                 .column(Column::initial(90.0).clip(true))
                 .column(Column::initial(70.0).clip(true))
                 .column(Column::initial(64.0).clip(true))
-                .column(Column::initial(96.0).clip(true))
-                .column(Column::remainder().at_least(120.0).clip(true));
+                .column(Column::initial(96.0).clip(true));
+            if owners {
+                tb = tb.column(Column::initial(130.0).clip(true));
+            }
+            tb = tb.column(Column::remainder().at_least(120.0).clip(true));
             tb.header(22.0, |mut h| {
                 h.col(|ui| self.sort_header(ui, "Name", SortBy::Name, acts));
                 if searching {
@@ -2441,6 +3491,9 @@ impl App {
                     });
                 }
                 h.col(|ui| self.sort_header(ui, "Size", SortBy::Size, acts));
+                if comparing {
+                    h.col(|ui| self.sort_header(ui, "Change", SortBy::Change, acts));
+                }
                 h.col(|ui| self.sort_header(ui, "Allocated", SortBy::Alloc, acts));
                 h.col(|ui| self.sort_header(ui, "Files", SortBy::Files, acts));
                 h.col(|ui| {
@@ -2449,6 +3502,11 @@ impl App {
                 h.col(|ui| {
                     ui.label("% of parent");
                 });
+                if owners {
+                    h.col(|ui| {
+                        ui.label("Owner");
+                    });
+                }
                 h.col(|ui| self.sort_header(ui, "Last modified", SortBy::Modified, acts));
             })
             .body(|body| {
@@ -2457,7 +3515,12 @@ impl App {
                     top.set(top.get().min(row.index()));
                     let id = rows[row.index()];
                     let n = &t.nodes[id as usize];
-                    row.set_selected(self.selected == Some(id));
+                    let picked = if self.multi.is_empty() {
+                        self.selected == Some(id)
+                    } else {
+                        self.multi.contains(&id)
+                    };
+                    row.set_selected(picked);
                     let bold = self.is_bold(t, id);
                     let nf = if bold { theme::bold_font(12.5) } else { FontId::proportional(12.5) };
                     row.col(|ui| {
@@ -2470,6 +3533,10 @@ impl App {
                         ui.label(RichText::new(&n.name).font(nf.clone()).color(self.name_colour(t, id)));
                         if self.pending.contains(&id) {
                             ui.label(RichText::new("scanning…").size(11.0).color(p.accent));
+                        }
+                        if n.attrs & scan::ATTR_HARDLINK != 0 {
+                            ui.label(RichText::new("hard link").size(11.0).color(p.muted))
+                                .on_hover_text("Another name for a file counted elsewhere, so it isn't counted again");
                         }
                     });
                     if searching {
@@ -2488,6 +3555,12 @@ impl App {
                         });
                     };
                     row.col(|ui| right(ui, self.size_text(n.size), nf.clone(), p.text));
+                    if comparing {
+                        row.col(|ui| {
+                            let (txt, col) = delta_text(self.change_of(id, n).flatten(), &p);
+                            right(ui, txt, FontId::proportional(12.5), col)
+                        });
+                    }
                     row.col(|ui| right(ui, self.size_text(n.alloc), nf.clone(), p.text));
                     row.col(|ui| {
                         let s = if n.is_dir { fmt::count(n.files) } else { "1".into() };
@@ -2501,11 +3574,23 @@ impl App {
                         let frac = self.weight(n) as f32 / base as f32;
                         pct_bar(ui, &p, frac, p.accent, 86.0);
                     });
+                    if owners {
+                        row.col(|ui| {
+                            ui.label(RichText::new(self.owner_text(t, id)).color(p.muted));
+                        });
+                    }
                     row.col(|ui| {
                         ui.label(RichText::new(fmt::date(n.modified)).color(p.muted));
                     });
                     let resp = row.response();
-                    if resp.clicked() || resp.secondary_clicked() {
+                    if resp.clicked() {
+                        let m = resp.ctx.input(|i| i.modifiers);
+                        acts.push(Action::Click {
+                            id,
+                            ctrl: m.ctrl || m.command,
+                            shift: m.shift,
+                        });
+                    } else if resp.secondary_clicked() && !self.multi.contains(&id) {
                         acts.push(Action::Select(id));
                     }
                     if resp.double_clicked() {
@@ -2522,6 +3607,165 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Owner of an item, looked up a few per frame and remembered.
+    fn owner_text(&self, t: &Tree, id: u32) -> String {
+        let mut cache = self.owners.borrow_mut();
+        if cache.0 != t.generation {
+            cache.0 = t.generation;
+            cache.1.clear();
+        }
+        if let Some(v) = cache.1.get(&id) {
+            return v.clone().unwrap_or_default();
+        }
+        let left = self.owner_budget.get();
+        if left == 0 {
+            self.owner_waiting.set(true);
+            return "…".into();
+        }
+        self.owner_budget.set(left - 1);
+        let v = crate::unlock::owner_of(&t.path_of(id));
+        cache.1.insert(id, v.clone());
+        v.unwrap_or_default()
+    }
+
+    fn open_empty(&mut self, ctx: &egui::Context) {
+        let Some(t) = &self.tree else { return };
+        let mut out: Vec<(PathBuf, u64)> = Vec::new();
+        let mut stack: Vec<u32> = t.nodes[self.current as usize].children.clone();
+        while let Some(i) = stack.pop() {
+            let n = &t.nodes[i as usize];
+            if !n.is_dir {
+                continue;
+            }
+            if n.files == 0 && !t.is_protected(i) && !self.pending.contains(&i) {
+                out.push((t.path_of(i), n.dirs));
+            } else {
+                stack.extend(n.children.iter().copied());
+            }
+        }
+        out.sort();
+        let label = t.display_path(self.current);
+        self.empty = Some(EmptyView::new(out, label, ctx));
+    }
+
+    fn start_duplicates(&mut self, min: u64, ctx: &egui::Context) {
+        let Some(t) = &self.tree else { return };
+        // Only files that share their size with another file can be duplicates.
+        let mut files: Vec<u32> = Vec::new();
+        let mut stack = vec![self.current];
+        while let Some(i) = stack.pop() {
+            let n = &t.nodes[i as usize];
+            if n.is_dir {
+                stack.extend(n.children.iter().copied());
+            } else if n.size >= min.max(1) && n.attrs & scan::ATTR_HARDLINK == 0 {
+                files.push(i);
+            }
+        }
+        let mut count: HashMap<u64, u32> = HashMap::new();
+        for &f in &files {
+            *count.entry(t.nodes[f as usize].size).or_default() += 1;
+        }
+        let cands: Vec<dupes::Candidate> = files
+            .into_iter()
+            .filter(|&f| count.get(&t.nodes[f as usize].size).copied().unwrap_or(0) > 1)
+            .map(|f| {
+                let n = &t.nodes[f as usize];
+                dupes::Candidate {
+                    path: t.path_of(f),
+                    size: n.size,
+                    modified: n.modified,
+                }
+            })
+            .collect();
+        let label = t.display_path(self.current);
+        self.dupes = Some(DupesView::new(cands, label, ctx));
+    }
+
+    fn build_export(&self, t: &Tree, id: u32) -> export::Report {
+        let row = |i: u32| {
+            let n = &t.nodes[i as usize];
+            export::Row {
+                name: n.name.clone(),
+                path: t.path_of(i).display().to_string(),
+                is_dir: n.is_dir,
+                size: n.size,
+                alloc: n.alloc,
+                files: n.files,
+                dirs: n.dirs,
+                modified: n.modified,
+            }
+        };
+        let mut ids = if id == self.current { self.list_rows() } else { t.nodes[id as usize].children.clone() };
+        self.sort_ids(t, &mut ids, self.sort, self.sort_desc);
+        let mut map: HashMap<String, (u64, u64)> = HashMap::new();
+        let mut heap: BinaryHeap<Reverse<(u64, u32)>> = BinaryHeap::new();
+        let mut stack = vec![id];
+        while let Some(i) = stack.pop() {
+            let n = &t.nodes[i as usize];
+            if n.is_dir {
+                stack.extend(n.children.iter().copied());
+            } else {
+                let e = map.entry(filters::ext_of(&n.name)).or_insert((0, 0));
+                e.0 += n.size;
+                e.1 += 1;
+                heap.push(Reverse((n.size, i)));
+                if heap.len() > 100 {
+                    heap.pop();
+                }
+            }
+        }
+        let mut types: Vec<export::TypeRow> = map
+            .into_iter()
+            .map(|(ext, (size, count))| export::TypeRow {
+                kind: if ext.is_empty() { "Other".into() } else { filters::category_of(&ext).to_string() },
+                ext,
+                count,
+                size,
+            })
+            .collect();
+        types.sort_by(|a, b| b.size.cmp(&a.size));
+        let mut largest: Vec<u32> = heap.into_iter().map(|Reverse((_, i))| i).collect();
+        largest.sort_by(|a, b| t.nodes[*b as usize].size.cmp(&t.nodes[*a as usize].size));
+        let n = &t.nodes[id as usize];
+        export::Report {
+            path: t.display_path(id),
+            created: now_secs(),
+            size: n.size,
+            alloc: n.alloc,
+            files: n.files,
+            dirs: n.dirs,
+            free: self.disk,
+            rows: ids.into_iter().map(row).collect(),
+            types,
+            largest: largest.into_iter().map(row).collect(),
+        }
+    }
+
+    fn export_report(&mut self, kind: ExportKind) {
+        let Some(t) = &self.tree else { return };
+        let report = self.build_export(t, self.current);
+        let (name, ext, what) = match kind {
+            ExportKind::Excel => ("Flash Size report.xlsx", "xlsx", "Excel workbook"),
+            _ => ("Flash Size report.html", "html", "Web page"),
+        };
+        let Some(path) = rfd::FileDialog::new().set_file_name(name).add_filter(what, &[ext]).save_file() else {
+            return;
+        };
+        let bytes = match kind {
+            ExportKind::Excel => export::xlsx(&report),
+            _ => export::html(&report).into_bytes(),
+        };
+        match std::fs::write(&path, bytes) {
+            Ok(()) => {
+                self.message = Some((format!("Exported to {}", path.display()), false));
+                if kind == ExportKind::Html {
+                    platform::open(&path);
+                }
+            }
+            Err(e) => self.message = Some((format!("Couldn't export: {e}"), true)),
+        }
     }
 
     fn extensions(&self, ui: &mut egui::Ui, acts: &mut Vec<Action>) {
@@ -2896,10 +4140,15 @@ impl App {
                     entry(ui, glyph::FOLDER_OPEN, p.folder, "New scan…", "Ctrl+N", Action::Browse);
                     entry(ui, glyph::REFRESH, p.accent, "Refresh scan", "F5", Action::RefreshAll);
                     ui.separator();
-                    entry(ui, glyph::EXPORT, p.accent, "Export to CSV…", "Ctrl+S", Action::Export);
+                    entry(ui, glyph::EXPORT, p.accent, "Export to CSV…", "Ctrl+S", Action::Export(ExportKind::Csv));
+                    entry(ui, glyph::TABLE, p.ok, "Export to Excel…", "", Action::Export(ExportKind::Excel));
+                    entry(ui, glyph::GLOBE, p.accent, "Export HTML report…", "", Action::Export(ExportKind::Html));
                     entry(ui, glyph::COPY, p.accent, "Copy list", "", Action::CopyList);
                     ui.separator();
+                    entry(ui, glyph::HISTORY, p.accent, "Saved scans…", "", Action::OpenScans);
                     entry(ui, glyph::BROOM, p.ok, "Cleanup suggestions…", "", Action::OpenCleanup);
+                    entry(ui, glyph::COPY, p.warn, "Duplicate files…", "", Action::FindDuplicates);
+                    entry(ui, glyph::FOLDER, p.folder, "Empty folders…", "", Action::FindEmpty);
                     entry(ui, glyph::SETTINGS, p.muted, "Options…", "Ctrl+,", Action::OpenOptions);
                     ui.separator();
                     entry(ui, glyph::CANCEL, p.muted, "Exit", "Alt+F4", Action::Exit);
@@ -2975,6 +4224,196 @@ impl App {
         } else if confirm {
             self.pending_delete = None;
             self.start_delete(node, permanent, ctx);
+        }
+    }
+
+    fn bulk_dialog(&mut self, ctx: &egui::Context) {
+        let p = self.pal;
+        let (Some(ask), Some(t)) = (self.bulk_ask.as_mut(), self.tree.as_ref()) else { return };
+        let total: u64 = ask.ids.iter().filter_map(|&i| t.nodes.get(i as usize)).map(|n| n.size).sum();
+        let n = ask.ids.len();
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Confirm delete")
+            .id(egui::Id::new("bulk_delete"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!("Delete {n} items?")).font(theme::bold_font(15.0)));
+                ui.label(format!("Together they take up {}.", fmt::size(total)));
+                ui.add_space(6.0);
+                ui.radio_value(&mut ask.permanent, false, "Move to Recycle Bin (can be restored)");
+                ui.radio_value(&mut ask.permanent, true, RichText::new("Delete permanently").color(p.red));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    let del = egui::Button::new(RichText::new(format!("Delete {n} items")).color(Color32::WHITE))
+                        .fill(Color32::from_rgb(196, 66, 58));
+                    if ui.add(del).clicked() {
+                        confirm = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.bulk_ask = None;
+        } else if confirm {
+            if let Some(a) = self.bulk_ask.take() {
+                self.start_bulk(a.ids, BulkOp::Delete(a.permanent));
+            }
+        }
+    }
+
+    fn dupes_dialog(&mut self, ctx: &egui::Context) {
+        let p = self.pal;
+        let Some(text) = self.dupes_ask.as_mut() else { return };
+        let label = self.tree.as_ref().map(|t| t.display_path(self.current)).unwrap_or_default();
+        let mut start = false;
+        let mut cancel = false;
+        egui::Window::new("Find duplicate files")
+            .id(egui::Id::new("dupes_ask"))
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Look for files with the same contents in:").color(p.muted));
+                ui.label(RichText::new(&label).monospace());
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Skip files smaller than");
+                    ui.add(egui::TextEdit::singleline(text).desired_width(50.0));
+                    ui.label("MB");
+                });
+                ui.label(
+                    RichText::new("Only files that share their exact size are read, so this is quick on most drives.")
+                        .color(p.muted)
+                        .size(11.5),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                    let go = egui::Button::new(RichText::new("Find duplicates").color(p.on_accent)).fill(p.accent);
+                    if ui.add(go).clicked() {
+                        start = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.dupes_ask = None;
+        } else if start {
+            let mb: f64 = self
+                .dupes_ask
+                .take()
+                .and_then(|t| t.trim().replace(',', ".").parse().ok())
+                .unwrap_or(1.0);
+            let min = (mb.max(0.0) * 1_048_576.0) as u64;
+            self.start_duplicates(min, ctx);
+        }
+    }
+
+    /// Handle what a tool window asked for. Returns true to close it.
+    fn tool_outcome(&mut self, out: ToolOutcome) -> bool {
+        match out {
+            ToolOutcome::None => false,
+            ToolOutcome::Close => true,
+            ToolOutcome::Removed { paths, freed } => {
+                self.remove_paths(&paths);
+                self.message = Some((
+                    if freed > 0 {
+                        format!("Deleted {} files, {} freed", paths.len(), fmt::size(freed))
+                    } else {
+                        format!("Removed {} folders", paths.len())
+                    },
+                    false,
+                ));
+                false
+            }
+            ToolOutcome::Message(m, err) => {
+                self.message = Some((m, err));
+                false
+            }
+            ToolOutcome::Compare(f) => {
+                self.load_saved(f, LoadFor::Compare);
+                matches!(self.job, Job::Loading { .. })
+            }
+            ToolOutcome::Open(f) => {
+                self.load_saved(f, LoadFor::Open);
+                matches!(self.job, Job::Loading { .. })
+            }
+            ToolOutcome::SaveNow => {
+                self.save_now(true);
+                false
+            }
+        }
+    }
+
+    fn tool_windows(&mut self, ctx: &egui::Context) {
+        let pal = self.pal;
+        if let Some(view) = self.dupes.as_mut() {
+            let mut open = true;
+            let mut out = ToolOutcome::None;
+            egui::Window::new("Duplicate files")
+                .id(egui::Id::new("dupes_window"))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([920.0, 620.0])
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ctx, |ui| out = view.ui(ui, &pal));
+            if self.tool_outcome(out) {
+                open = false;
+            }
+            if !open {
+                if let Some(v) = self.dupes.take() {
+                    v.stop();
+                }
+            }
+        }
+        if let Some(view) = self.empty.as_mut() {
+            let mut open = true;
+            let mut out = ToolOutcome::None;
+            egui::Window::new("Empty folders")
+                .id(egui::Id::new("empty_window"))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([820.0, 560.0])
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ctx, |ui| out = view.ui(ui, &pal));
+            if self.tool_outcome(out) {
+                open = false;
+            }
+            if !open {
+                self.empty = None;
+            }
+        }
+        if let Some(view) = self.scans.as_mut() {
+            let mut open = true;
+            let mut out = ToolOutcome::None;
+            egui::Window::new("Saved scans")
+                .id(egui::Id::new("scans_window"))
+                .collapsible(false)
+                .resizable(true)
+                .default_size([760.0, 540.0])
+                .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+                .open(&mut open)
+                .show(ctx, |ui| out = view.ui(ui, &pal));
+            if self.tool_outcome(out) {
+                open = false;
+            }
+            if !open {
+                self.scans = None;
+            }
         }
     }
 
@@ -3203,7 +4642,7 @@ impl App {
         let title = match (&self.tree, self.report.as_ref()) {
             (Some(t), Some(r)) if (r.id as usize) < t.nodes.len() => {
                 if r.id == t.root {
-                    format!("Details: {}", t.root_path.display())
+                    format!("Details: {}", t.display_path(r.id))
                 } else {
                     format!("Details: {}", t.nodes[r.id as usize].name)
                 }
@@ -3283,6 +4722,7 @@ impl App {
             return;
         }
         let sel = self.selected;
+        let multi = self.multi.len() > 1;
         let current = self.current;
         let is_dir = |id: u32| {
             self.tree
@@ -3293,9 +4733,13 @@ impl App {
         ctx.input(|i| {
             let m = i.modifiers;
             if i.key_pressed(egui::Key::Delete) {
-                if let Some(s) = sel {
-                    acts.push(Action::AskDelete(s, m.shift));
+                if sel.is_some() || multi {
+                    acts.push(Action::AskBulk(m.shift));
                 }
+            } else if m.ctrl && i.key_pressed(egui::Key::A) {
+                acts.push(Action::SelectAll);
+            } else if i.key_pressed(egui::Key::Escape) && multi {
+                acts.push(Action::ClearSelection);
             } else if i.key_pressed(egui::Key::Backspace) {
                 acts.push(Action::Up);
             } else if m.alt && i.key_pressed(egui::Key::ArrowLeft) {
@@ -3329,7 +4773,7 @@ impl App {
             } else if m.ctrl && i.key_pressed(egui::Key::N) {
                 acts.push(Action::Browse);
             } else if m.ctrl && i.key_pressed(egui::Key::S) {
-                acts.push(Action::Export);
+                acts.push(Action::Export(ExportKind::Csv));
             } else if m.ctrl && i.key_pressed(egui::Key::Comma) {
                 acts.push(Action::OpenOptions);
             }
@@ -3354,6 +4798,11 @@ impl eframe::App for App {
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        if self.compare.is_some() {
+            self.recompute_compare(false);
+        }
+        self.owner_budget.set(8);
+        self.owner_waiting.set(false);
 
         // Fill caches the visible view needs.
         if self.tree.is_some() {
@@ -3370,7 +4819,7 @@ impl eframe::App for App {
 
         let mut acts: Vec<Action> = Vec::new();
         let mut title = match &self.tree {
-            Some(t) => format!("{} - Flash Size", t.path_of(self.current).display()),
+            Some(t) => format!("{} - Flash Size", t.display_path(self.current)),
             None => "Flash Size".to_string(),
         };
         if self.is_admin {
@@ -3463,6 +4912,8 @@ impl eframe::App for App {
             match outcome {
                 CleanupOutcome::None => {}
                 CleanupOutcome::Close => open = false,
+                CleanupOutcome::EmptyFolders => acts.push(Action::FindEmpty),
+                CleanupOutcome::Duplicates => acts.push(Action::FindDuplicates),
                 CleanupOutcome::RunAsAdmin => acts.push(Action::RunAsAdmin),
                 CleanupOutcome::Cleaned(freed) => {
                     self.message = Some((format!("Cleanup freed {}", fmt::size(freed)), false));
@@ -3476,6 +4927,13 @@ impl eframe::App for App {
             if !open {
                 self.cleanup = None;
             }
+        }
+
+        self.bulk_dialog(ctx);
+        self.dupes_dialog(ctx);
+        self.tool_windows(ctx);
+        if self.owner_waiting.get() {
+            ctx.request_repaint_after(Duration::from_millis(30));
         }
 
         self.keyboard(ctx, &mut acts);
