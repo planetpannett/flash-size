@@ -14,7 +14,7 @@ use crate::drives::DriveRow;
 use crate::{fmt, platform, shell};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, RichText, Sense, Stroke};
 use egui_extras::{Column, TableBuilder};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -201,6 +201,13 @@ pub struct App {
     ages: Option<((u32, u64), Vec<AgeRow>)>,
     map_cache: RefCell<Option<(MapKey, Vec<Block>)>>,
     chart_menu_node: RefCell<Option<u32>>,
+    /// Where each folder's list was scrolled to (top row) and which item
+    /// was selected, so going back returns to the same spot.
+    view_pos: HashMap<u32, (usize, Option<u32>)>,
+    /// Top visible row of the Details list last frame, and its folder.
+    seen_row: Cell<(u32, usize)>,
+    /// Scroll the Details list to this row once, for this folder.
+    restore_row: Cell<Option<(u32, usize)>>,
 
     open_pools: HashSet<String>,
     pending_delete: Option<PendingDelete>,
@@ -308,6 +315,9 @@ impl App {
             ages: None,
             map_cache: RefCell::new(None),
             chart_menu_node: RefCell::new(None),
+            view_pos: HashMap::new(),
+            seen_row: Cell::new((NONE, 0)),
+            restore_row: Cell::new(None),
             pending_delete: None,
             options: None,
             unlock: None,
@@ -553,6 +563,8 @@ impl App {
         self.pending.clear();
         self.back.clear();
         self.fwd.clear();
+        self.view_pos.clear();
+        self.restore_row.set(None);
         self.invalidate();
 
         let progress = Arc::new(Progress::default());
@@ -651,6 +663,9 @@ impl App {
     fn remap(&mut self, old: u32, new: u32) {
         if self.current == old {
             self.current = new;
+        }
+        if let Some(v) = self.view_pos.remove(&old) {
+            self.view_pos.insert(new, v);
         }
         if self.selected == Some(old) {
             self.selected = Some(new);
@@ -903,20 +918,43 @@ impl App {
 
     // ---------- actions ----------
 
-    fn go_to(&mut self, id: u32) {
+    /// Remember the current folder's scroll position and selection, switch to
+    /// `id`, and put back whatever was remembered for it (top of the list for
+    /// a folder not opened before).
+    fn switch_folder(&mut self, id: u32) {
+        let (seen_dir, seen) = self.seen_row.get();
+        let row = if seen_dir == self.current {
+            seen
+        } else {
+            self.view_pos.get(&self.current).map(|v| v.0).unwrap_or(0)
+        };
+        let came_from = self.current;
+        self.view_pos.insert(came_from, (row, self.selected));
+        self.current = id;
+        let (row, sel) = self.view_pos.get(&id).copied().unwrap_or((0, None));
+        self.selected = sel;
+        // Coming back out of a subfolder: highlight the folder we were in.
         if let Some(t) = &self.tree {
-            if !t.nodes[id as usize].is_dir || id == self.current {
-                return;
+            if t.nodes.get(came_from as usize).map(|n| n.parent) == Some(id) {
+                self.selected = Some(came_from);
             }
-            self.back.push(self.current);
-            self.fwd.clear();
-            self.current = id;
-            self.selected = None;
-            let mut p = id;
-            while p != NONE {
-                self.expanded.insert(p);
-                p = t.nodes[p as usize].parent;
-            }
+        }
+        self.restore_row.set(Some((id, row)));
+    }
+
+    fn go_to(&mut self, id: u32) {
+        let Some(t) = &self.tree else { return };
+        if !t.nodes[id as usize].is_dir || id == self.current {
+            return;
+        }
+        self.back.push(self.current);
+        self.fwd.clear();
+        self.switch_folder(id);
+        let Some(t) = &self.tree else { return };
+        let mut p = id;
+        while p != NONE {
+            self.expanded.insert(p);
+            p = t.nodes[p as usize].parent;
         }
     }
 
@@ -927,24 +965,20 @@ impl App {
             Action::Back => {
                 if let Some(b) = self.back.pop() {
                     self.fwd.push(self.current);
-                    self.current = b;
-                    self.selected = None;
+                    self.switch_folder(b);
                 }
             }
             Action::Forward => {
                 if let Some(f) = self.fwd.pop() {
                     self.back.push(self.current);
-                    self.current = f;
-                    self.selected = None;
+                    self.switch_folder(f);
                 }
             }
             Action::Up => {
                 if let Some(t) = &self.tree {
                     let p = t.nodes[self.current as usize].parent;
                     if p != NONE {
-                        let cur = self.current;
                         self.go_to(p);
-                        self.selected = Some(cur);
                     }
                 }
             }
@@ -2383,6 +2417,12 @@ impl App {
                 .sense(Sense::click())
                 .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
                 .column(Column::initial(300.0).at_least(140.0).clip(true));
+            if let Some((dir, row)) = self.restore_row.get() {
+                if dir == self.current && !searching {
+                    self.restore_row.set(None);
+                    tb = tb.scroll_to_row(row.min(rows.len() - 1), Some(egui::Align::TOP));
+                }
+            }
             if searching {
                 tb = tb.column(Column::initial(240.0).at_least(80.0).clip(true));
             }
@@ -2412,7 +2452,9 @@ impl App {
                 h.col(|ui| self.sort_header(ui, "Last modified", SortBy::Modified, acts));
             })
             .body(|body| {
+                let top = Cell::new(usize::MAX);
                 body.rows(rh, rows.len(), |mut row| {
+                    top.set(top.get().min(row.index()));
                     let id = rows[row.index()];
                     let n = &t.nodes[id as usize];
                     row.set_selected(self.selected == Some(id));
@@ -2475,6 +2517,9 @@ impl App {
                     }
                     resp.context_menu(|ui| self.item_menu(ui, t, id, acts));
                 });
+                if !searching && top.get() != usize::MAX {
+                    self.seen_row.set((self.current, top.get()));
+                }
             });
         });
     }
