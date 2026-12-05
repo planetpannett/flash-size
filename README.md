@@ -1,4 +1,4 @@
-# Flash Size 0.2.0
+# Flash Size 0.3.0
 
 <p align="center"><img src="assets/icon.png" alt="Flash Size logo" width="128"></p>
 
@@ -13,7 +13,7 @@ Double-click **build.bat**. The first run installs anything missing (Visual Stud
 
 When it finishes, `dist\` contains:
 
-- `FlashSize-Setup-0.2.0.exe`: the installer
+- `FlashSize-Setup-0.3.0.exe`: the installer
 - `FlashSize.exe`: a portable copy that runs without installing
 
 To release a new version, change `version` in `Cargo.toml` and run build.bat again.
@@ -47,6 +47,15 @@ To release a new version, change `version` in `Cargo.toml` and run build.bat aga
   - **Folders:** Flash Size › Scan, Unlock…, Force delete…
   - **Files:** Flash Size › Unlock…, Force delete…
   - **Drives and the empty space inside a folder:** Scan with Flash Size
+- **Keeps itself up to date:** after a scan, Flash Size watches the folder and updates sizes as files are added, changed or deleted, with no rescan. The status bar shows **Freed since opened**: how much smaller the scanned folder is than at its first full scan after Flash Size was opened.
+- **Saved scans:** finished scans are saved (the last 5 of each folder by default). Scan › **Compare with earlier** adds a Change column showing what grew or shrank, and which items are new. Scanning a folder you've scanned before shows the saved scan straight away and refreshes it in the background.
+- **Duplicate files** (Tools, Cleanup or right-click a folder): finds files with the same contents. Files are compared by size first, then by their start and end, and only then read in full. Tick copies, or use "Select all but the newest", then send them to the Recycle Bin.
+- **Empty folders** (Tools or Cleanup): lists folders with no files in them.
+- **Select several items** in Details with Ctrl+click or Shift+click (Ctrl+A for all), then delete them or move them to another folder or drive together.
+- **Storage pools:** "Scan all" next to a pool in the drive list scans every drive letter of the pool as one tree.
+- **Path bar** above the views: click a folder to go back to it, or a folder above the scan to scan that instead.
+- **Owner column** (View › Owner column) and **hard links** counted once (Options › Scanning; fast NTFS mode always does this).
+- **Export** to CSV, Excel (.xlsx) or an HTML report.
 - **Unlock:** shows which apps have a file open, and lets you close the app or end its process. For "Access denied" items it can take ownership (needs admin). It can also delete items, or delete them the next time Windows starts. Force unlock, which works without closing the app, is an Advanced option with a warning, switched on in Options › Right-click menu.
 
 | Key | Action |
@@ -55,6 +64,8 @@ To release a new version, change `version` in `Cargo.toml` and run build.bat aga
 | Backspace | Up one level |
 | Alt+Left / Alt+Right | Back / Forward |
 | Delete / Shift+Delete | Recycle Bin / delete permanently (asks first) |
+| Ctrl+A | Select everything in the list |
+| Ctrl+click / Shift+click | Add to the selection / select a range |
 | Ctrl+U | Unlock the selected item |
 | Alt+Enter | Windows Properties |
 | Ctrl+Shift+C | Copy path |

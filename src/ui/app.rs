@@ -377,6 +377,10 @@ pub struct App {
     empty: Option<EmptyView>,
     scans: Option<ScansView>,
     bulk_ask: Option<BulkAsk>,
+    /// Changes seen on disk, applied every few seconds so big trees
+    /// aren't re-laid-out constantly.
+    watch_buf: Vec<watch::Change>,
+    watch_applied: Instant,
 }
 
 fn now_secs() -> i64 {
@@ -513,25 +517,14 @@ impl App {
             empty: None,
             scans: None,
             bulk_ask: None,
+            watch_buf: Vec::new(),
+            watch_applied: Instant::now(),
         };
         if app.settings.size_mode == SizeMode::Allocated {
             app.sort = SortBy::Alloc;
         }
         if let Some(tg) = start_target {
-            // Show the last saved scan of this target straight away, and
-            // refresh it in the background.
-            let saved = if app.settings.instant_reopen {
-                snapshot::list(&tg.key()).into_iter().next()
-            } else {
-                None
-            };
-            match saved {
-                Some(h) => {
-                    app.target = Some(tg);
-                    app.load_saved(h.file, LoadFor::Startup);
-                }
-                None => app.start_target(tg, false),
-            }
+            app.start_target(tg, false);
         }
         app
     }
@@ -842,9 +835,28 @@ impl App {
         c
     }
 
+    /// Scan a folder or pool. If it was scanned before (and the option is
+    /// on), show that saved scan at once and refresh it in the background.
+    fn start_target(&mut self, target: Target, background: bool) {
+        if self.busy() {
+            return;
+        }
+        if !background && self.settings.instant_reopen {
+            if let Some(h) = snapshot::list(&target.key()).into_iter().next() {
+                self.watcher = None;
+                self.watch_buf.clear();
+                self.compare = None;
+                self.target = Some(target);
+                self.load_saved(h.file, LoadFor::Startup);
+                return;
+            }
+        }
+        self.scan_now(target, background);
+    }
+
     /// Scan a folder or pool. With `background`, the tree on screen stays
     /// until the new one is complete.
-    fn start_target(&mut self, target: Target, background: bool) {
+    fn scan_now(&mut self, target: Target, background: bool) {
         if self.busy() {
             return;
         }
@@ -864,6 +876,7 @@ impl App {
         }
         let background = background && self.tree.is_some();
         self.watcher = None;
+        self.watch_buf.clear();
         self.path_input = target.label();
         self.message = None;
         if !background {
@@ -1340,7 +1353,7 @@ impl App {
                 }
                 Msg::Watch(WatchMsg::Changes(list)) => {
                     if self.cached_from.is_none() && !self.scanning() && self.incoming.is_none() {
-                        self.apply_changes(list);
+                        self.watch_buf.extend(list);
                     }
                 }
                 Msg::Watch(WatchMsg::Overflow) => {
@@ -1361,12 +1374,12 @@ impl App {
                         (LoadFor::Startup, Ok((h, tree))) => {
                             self.show_loaded(&h, tree);
                             if let Some(tg) = self.target.clone() {
-                                self.start_target(tg, true);
+                                self.scan_now(tg, true);
                             }
                         }
                         (LoadFor::Startup, Err(_)) => {
                             if let Some(tg) = self.target.clone() {
-                                self.start_target(tg, false);
+                                self.scan_now(tg, false);
                             }
                         }
                         (LoadFor::Open, Ok((h, tree))) => {
@@ -4797,6 +4810,16 @@ impl eframe::App for App {
         self.poll();
         if self.busy() {
             ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if !self.watch_buf.is_empty() {
+            let wait = Duration::from_millis(2500);
+            if self.watch_applied.elapsed() >= wait && !self.busy() {
+                let list = std::mem::take(&mut self.watch_buf);
+                self.apply_changes(list);
+                self.watch_applied = Instant::now();
+            } else {
+                ctx.request_repaint_after(wait.saturating_sub(self.watch_applied.elapsed()));
+            }
         }
         if self.compare.is_some() {
             self.recompute_compare(false);

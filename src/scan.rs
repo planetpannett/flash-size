@@ -694,17 +694,6 @@ impl Tree {
         p
     }
 
-    /// True if `id` is `anc` or sits somewhere inside it.
-    pub fn is_ancestor_or_self(&self, anc: u32, mut id: u32) -> bool {
-        while id != NONE {
-            if id == anc {
-                return true;
-            }
-            id = self.nodes[id as usize].parent;
-        }
-        false
-    }
-
     /// True if `id` is still part of the tree (not replaced or removed).
     pub fn is_live(&self, id: u32) -> bool {
         if id as usize >= self.nodes.len() {
@@ -724,15 +713,6 @@ impl Tree {
             }
         }
         true
-    }
-
-    pub fn depth(&self, mut id: u32) -> usize {
-        let mut d = 0;
-        while id != self.root && id != NONE {
-            id = self.nodes[id as usize].parent;
-            d += 1;
-        }
-        d
     }
 
     /// (count, total bytes, allocated bytes) of the files directly in a folder.

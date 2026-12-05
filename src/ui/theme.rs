@@ -58,7 +58,6 @@ pub mod glyph {
     pub const MOVE: char = '\u{E8DE}';
     pub const GLOBE: char = '\u{E774}';
     pub const TABLE: char = '\u{E80A}';
-    pub const PERSON: char = '\u{E77B}';
     pub const EYE: char = '\u{E7B3}';
 }
 
