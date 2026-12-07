@@ -108,6 +108,7 @@ pub struct Settings {
     pub instant_reopen: bool,
     pub hardlinks_once: bool,
     pub show_owner: bool,
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -155,6 +156,7 @@ impl Default for Settings {
             instant_reopen: true,
             hardlinks_once: false,
             show_owner: false,
+            check_updates: true,
         }
     }
 }
@@ -290,6 +292,7 @@ impl Settings {
         kv("instant_reopen", b(self.instant_reopen).into());
         kv("hardlinks_once", b(self.hardlinks_once).into());
         kv("show_owner", b(self.show_owner).into());
+        kv("check_updates", b(self.check_updates).into());
         o
     }
 
@@ -373,6 +376,7 @@ impl Settings {
                 "instant_reopen" => s.instant_reopen = pb(v).unwrap_or(s.instant_reopen),
                 "hardlinks_once" => s.hardlinks_once = pb(v).unwrap_or(s.hardlinks_once),
                 "show_owner" => s.show_owner = pb(v).unwrap_or(s.show_owner),
+                "check_updates" => s.check_updates = pb(v).unwrap_or(s.check_updates),
                 "top_files" => {
                     s.top_files = v
                         .parse::<usize>()

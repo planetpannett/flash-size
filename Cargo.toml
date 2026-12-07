@@ -1,6 +1,6 @@
 [package]
 name = "flash-size"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 description = "Fast disk space analyser"
 authors = ["Anthony Pannett"]

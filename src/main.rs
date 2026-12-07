@@ -17,6 +17,7 @@ mod snapshot;
 mod treemap;
 mod ui;
 mod unlock;
+mod update;
 mod watch;
 
 use eframe::egui;

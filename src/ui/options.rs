@@ -439,6 +439,13 @@ impl OptionsView {
             "Includes protected folders and turns on fast NTFS scanning. Windows asks for permission each time.",
             &mut d.always_admin,
         );
+        switch_row(
+            ui,
+            p,
+            "Check for updates when Flash Size starts",
+            "Asks GitHub for the latest release and shows a link in the status bar if there's a newer version. Help › Check for updates checks any time.",
+            &mut d.check_updates,
+        );
         card(ui, p, |ui| {
             ui.label(RichText::new("When Flash Size starts without a folder").font(bold_font(13.0)));
             ui.radio_value(&mut d.start_action, StartAction::Nothing, "Do nothing");

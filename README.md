@@ -1,4 +1,4 @@
-# Flash Size 0.3.0
+# Flash Size 0.4.0
 
 <p align="center"><img src="assets/icon.png" alt="Flash Size logo" width="128"></p>
 
@@ -13,7 +13,7 @@ Double-click **build.bat**. The first run installs anything missing (Visual Stud
 
 When it finishes, `dist\` contains:
 
-- `FlashSize-Setup-0.3.0.exe`: the installer
+- `FlashSize-Setup-0.4.0.exe`: the installer
 - `FlashSize.exe`: a portable copy that runs without installing
 
 To release a new version, change `version` in `Cargo.toml` and run build.bat again.
@@ -56,6 +56,7 @@ To release a new version, change `version` in `Cargo.toml` and run build.bat aga
 - **Path bar** above the views: click a folder to go back to it, or a folder above the scan to scan that instead.
 - **Owner column** (View › Owner column) and **hard links** counted once (Options › Scanning; fast NTFS mode always does this).
 - **Export** to CSV, Excel (.xlsx) or an HTML report.
+- **Check for updates** (Help › Check for updates): asks GitHub for the latest release and can download and run the new installer. It also checks quietly at startup (Options › Startup) and shows a link in the status bar when there's a newer version.
 - **Unlock:** shows which apps have a file open, and lets you close the app or end its process. For "Access denied" items it can take ownership (needs admin). It can also delete items, or delete them the next time Windows starts. Force unlock, which works without closing the app, is an Advanced option with a warning, switched on in Options › Right-click menu.
 
 | Key | Action |

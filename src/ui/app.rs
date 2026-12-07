@@ -13,13 +13,13 @@ use crate::settings::{Settings, SizeMode, ThemeMode, Unit};
 use crate::treemap::{self, Block, R};
 use crate::drives::DriveRow;
 use crate::watch::WatchMsg;
-use crate::{dupes, export, fileops, fmt, platform, shell, snapshot, watch};
+use crate::{dupes, export, fileops, fmt, platform, shell, snapshot, update, watch};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, RichText, Sense, Stroke};
 use egui_extras::{Column, TableBuilder};
 use std::cell::{Cell, RefCell};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,6 +41,18 @@ enum Msg {
         moved_to: Option<PathBuf>,
     },
     Saved(Result<PathBuf, String>, bool),
+    /// Answer from GitHub; `true` when the person asked for the check.
+    Update(Result<update::Release, String>, bool),
+    UpdateDownloaded(Result<PathBuf, String>),
+}
+
+/// The "Check for updates" window.
+enum UpdateView {
+    Checking,
+    UpToDate,
+    Available(update::Release),
+    Downloading(update::Release),
+    Failed(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -245,6 +257,8 @@ enum Action {
     ToggleFileMenu,
     About,
     Shortcuts,
+    CheckUpdates,
+    ShowUpdate,
     Report(u32),
     Exit,
 }
@@ -381,6 +395,9 @@ pub struct App {
     /// aren't re-laid-out constantly.
     watch_buf: Vec<watch::Change>,
     watch_applied: Instant,
+    update_view: Option<UpdateView>,
+    /// A newer version found by the check at startup.
+    update_notice: Option<update::Release>,
 }
 
 fn now_secs() -> i64 {
@@ -519,7 +536,12 @@ impl App {
             bulk_ask: None,
             watch_buf: Vec::new(),
             watch_applied: Instant::now(),
+            update_view: None,
+            update_notice: None,
         };
+        if app.settings.check_updates {
+            app.check_updates(false);
+        }
         if app.settings.size_mode == SizeMode::Allocated {
             app.sort = SortBy::Alloc;
         }
@@ -952,6 +974,164 @@ impl App {
             });
         if spawned.is_ok() {
             self.job = Job::Rescanning { progress };
+        }
+    }
+
+    /// Ask GitHub for the latest release in the background.
+    fn check_updates(&mut self, manual: bool) {
+        if manual {
+            self.update_view = Some(UpdateView::Checking);
+        }
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let _ = std::thread::Builder::new().name("update".into()).spawn(move || {
+            let r = update::latest();
+            let _ = tx.send(Msg::Update(r, manual));
+            ctx.request_repaint();
+        });
+    }
+
+    fn download_update(&mut self, r: update::Release) {
+        let Some((url, name)) = r.installer.clone() else {
+            platform::open(Path::new(&r.page));
+            return;
+        };
+        self.update_view = Some(UpdateView::Downloading(r));
+        let tx = self.tx.clone();
+        let ctx = self.egui_ctx.clone();
+        let _ = std::thread::Builder::new().name("download".into()).spawn(move || {
+            let res = update::download(&url, &name);
+            let _ = tx.send(Msg::UpdateDownloaded(res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        let p = self.pal;
+        let Some(view) = &self.update_view else { return };
+        let mut open = true;
+        let mut close = false;
+        let mut get: Option<update::Release> = None;
+        let mut again = false;
+        egui::Window::new("Check for updates")
+            .id(egui::Id::new("update_window"))
+            .collapsible(false)
+            .resizable(false)
+            .default_width(520.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.label(RichText::new(format!("You have version {}", update::current())).color(p.muted));
+                ui.add_space(6.0);
+                match view {
+                    UpdateView::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Checking GitHub for a newer version…");
+                        });
+                    }
+                    UpdateView::UpToDate => {
+                        ui.horizontal(|ui| {
+                            icon(ui, glyph::CHECK, 16.0, p.ok);
+                            ui.label(RichText::new("Flash Size is up to date.").font(theme::bold_font(14.0)));
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Check again").clicked() {
+                                again = true;
+                            }
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                        });
+                    }
+                    UpdateView::Failed(e) => {
+                        ui.horizontal(|ui| {
+                            icon(ui, glyph::WARNING, 16.0, p.warn);
+                            ui.label(RichText::new("Couldn't check for updates").font(theme::bold_font(14.0)));
+                        });
+                        ui.label(RichText::new(e).color(p.muted));
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Try again").clicked() {
+                                again = true;
+                            }
+                            if ui.button("Open releases page").clicked() {
+                                platform::open(Path::new(&format!("https://github.com/{}/releases", update::REPO)));
+                            }
+                        });
+                    }
+                    UpdateView::Available(r) | UpdateView::Downloading(r) => {
+                        let downloading = matches!(view, UpdateView::Downloading(_));
+                        ui.horizontal(|ui| {
+                            icon(ui, glyph::REFRESH, 16.0, p.accent);
+                            ui.label(
+                                RichText::new(format!("Version {} is available", r.version))
+                                    .font(theme::bold_font(15.0)),
+                            );
+                        });
+                        if !r.notes.trim().is_empty() {
+                            ui.add_space(6.0);
+                            egui::Frame::none()
+                                .fill(p.card)
+                                .rounding(6.0)
+                                .stroke(Stroke::new(1.0_f32, p.border))
+                                .inner_margin(egui::Margin::same(10.0))
+                                .show(ui, |ui| {
+                                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                        for line in r.notes.lines() {
+                                            let l = line.trim_end();
+                                            if let Some(h) = l.strip_prefix("## ").or_else(|| l.strip_prefix("# ")) {
+                                                ui.label(RichText::new(h).font(theme::bold_font(13.5)));
+                                            } else if let Some(b) = l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")) {
+                                                ui.label(format!("•  {}", b.replace("**", "").replace('*', "")));
+                                            } else if !l.is_empty() {
+                                                ui.label(l.replace("**", ""));
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                        ui.add_space(8.0);
+                        if downloading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Downloading the installer…");
+                            });
+                        } else {
+                            ui.horizontal(|ui| {
+                                let label = if r.installer.is_some() { "Download and install" } else { "Open download page" };
+                                let b = egui::Button::new(RichText::new(label).color(p.on_accent)).fill(p.accent);
+                                if ui.add(b).clicked() {
+                                    get = Some(r.clone());
+                                }
+                                if ui.button("Release page").clicked() {
+                                    platform::open(Path::new(&r.page));
+                                }
+                                if ui.button("Later").clicked() {
+                                    close = true;
+                                }
+                            });
+                            if r.installer.is_some() {
+                                ui.label(
+                                    RichText::new("The installer opens and Flash Size closes so it can be updated. Your settings are kept.")
+                                        .color(p.muted)
+                                        .size(11.5),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        if !open || close {
+            self.update_view = None;
+        }
+        if again {
+            self.check_updates(true);
+        }
+        if let Some(r) = get {
+            self.download_update(r);
         }
     }
 
@@ -1421,6 +1601,32 @@ impl App {
                     }
                     self.message = Some((m, !failed.is_empty()));
                 }
+                Msg::Update(r, manual) => match r {
+                    Ok(rel) if update::newer(&rel.version, update::current()) => {
+                        if manual || self.update_view.is_some() {
+                            self.update_view = Some(UpdateView::Available(rel.clone()));
+                        }
+                        self.update_notice = Some(rel);
+                    }
+                    Ok(_) => {
+                        self.update_notice = None;
+                        if manual {
+                            self.update_view = Some(UpdateView::UpToDate);
+                        }
+                    }
+                    Err(e) => {
+                        if manual {
+                            self.update_view = Some(UpdateView::Failed(e));
+                        }
+                    }
+                },
+                Msg::UpdateDownloaded(r) => match r {
+                    Ok(path) => {
+                        platform::open(&path);
+                        self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(e) => self.update_view = Some(UpdateView::Failed(format!("Download failed: {e}"))),
+                },
                 Msg::Saved(r, manual) => match r {
                     Ok(_) => {
                         if manual {
@@ -1919,6 +2125,12 @@ impl App {
             Action::ToggleFileMenu => self.file_menu = !self.file_menu,
             Action::About => self.about = true,
             Action::Shortcuts => self.shortcuts = true,
+            Action::CheckUpdates => self.check_updates(true),
+            Action::ShowUpdate => {
+                if let Some(r) = self.update_notice.clone() {
+                    self.update_view = Some(UpdateView::Available(r));
+                }
+            }
             Action::Report(id) => {
                 self.report = Some(ReportState {
                     id,
@@ -2393,6 +2605,11 @@ impl App {
             if big_button(ui, &p, glyph::KEYBOARD, p.accent, "Keyboard shortcuts", true, false).clicked() {
                 acts.push(Action::Shortcuts);
             }
+            if big_button(ui, &p, glyph::REFRESH, p.ok, "Check for updates", true, self.update_notice.is_some())
+                .clicked()
+            {
+                acts.push(Action::CheckUpdates);
+            }
         });
         group(ui, &p, "About", |ui| {
             if big_button(ui, &p, glyph::INFO, p.accent, "About Flash Size", true, false).clicked() {
@@ -2746,6 +2963,14 @@ impl App {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.is_admin {
                             ui.label(RichText::new("Administrator").color(p.accent));
+                        }
+                        if let Some(r) = &self.update_notice {
+                            if ui
+                                .link(RichText::new(format!("Update available: {}", r.version)).color(p.accent))
+                                .clicked()
+                            {
+                                acts.push(Action::ShowUpdate);
+                            }
                         }
                         if self.watcher.is_some() {
                             icon(ui, glyph::EYE, 12.0, p.ok)
@@ -4434,6 +4659,7 @@ impl App {
         let p = self.pal;
         if self.about {
             let mut open = true;
+            let mut check = false;
             egui::Window::new("About Flash Size")
                 .collapsible(false)
                 .resizable(false)
@@ -4449,7 +4675,19 @@ impl App {
                         if self.is_admin { "administrator" } else { "a standard user" }
                     ));
                     ui.label(format!("Settings: {}", Settings::file_path().display()));
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Check for updates").clicked() {
+                            check = true;
+                        }
+                        if ui.link("Flash Size on GitHub").clicked() {
+                            platform::open(Path::new(&format!("https://github.com/{}", update::REPO)));
+                        }
+                    });
                 });
+            if check {
+                self.check_updates(true);
+            }
             self.about = open;
         }
         if self.shortcuts {
@@ -4954,6 +5192,7 @@ impl eframe::App for App {
 
         self.bulk_dialog(ctx);
         self.dupes_dialog(ctx);
+        self.update_window(ctx);
         self.tool_windows(ctx);
         if self.owner_waiting.get() {
             ctx.request_repaint_after(Duration::from_millis(30));
