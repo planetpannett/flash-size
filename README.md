@@ -1,4 +1,4 @@
-# Flash Size 0.4.0
+# Flash Size 0.4.1
 
 <p align="center"><img src="assets/icon.png" alt="Flash Size logo" width="128"></p>
 
@@ -13,7 +13,7 @@ Double-click **build.bat**. The first run installs anything missing (Visual Stud
 
 When it finishes, `dist\` contains:
 
-- `FlashSize-Setup-0.4.0.exe`: the installer
+- `FlashSize-Setup-0.4.1.exe`: the installer
 - `FlashSize.exe`: a portable copy that runs without installing
 
 To release a new version, change `version` in `Cargo.toml` and run build.bat again.

@@ -32,8 +32,49 @@ pub struct Suggestion {
     pub files: Vec<PathBuf>,
     /// Send to the Recycle Bin instead of deleting.
     pub to_recycle_bin: bool,
+    /// Leave alone anything in `dirs` made or changed within this time.
+    pub keep_newer: Option<Duration>,
     pub special: Special,
     pub needs_admin: bool,
+}
+
+/// A running installer keeps its files in the temp folder, not always open: leave a day.
+const TEMP_AGE: Duration = Duration::from_secs(24 * 3600);
+
+fn keep_newer_for(id: &str) -> Option<Duration> {
+    (id == "temp").then_some(TEMP_AGE)
+}
+
+/// Was this made or last changed longer ago than `age`? Not if it can't be told.
+fn older_than(md: &std::fs::Metadata, age: Duration) -> bool {
+    let times = [md.modified().ok(), md.created().ok()];
+    let mut known = times.iter().flatten().peekable();
+    known.peek().is_some() && known.all(|t| t.elapsed().is_ok_and(|e| e > age))
+}
+
+/// The files under `dir` that are older than `age`: total size, and deleted if `delete`. Folders
+/// left empty go too, if they're old enough themselves.
+fn old_files(dir: &Path, age: Duration, delete: bool) -> u64 {
+    let mut bytes = 0;
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (Ok(ft), Ok(md)) = (e.file_type(), e.metadata()) else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            let old = older_than(&md, age); // before what's inside goes, which changes it
+            bytes += old_files(&e.path(), age, delete);
+            if delete && old {
+                let _ = std::fs::remove_dir(e.path()); // only works when it's empty
+            }
+        } else if older_than(&md, age) {
+            bytes += md.len();
+            if delete {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    bytes
 }
 
 /// Total size and file count of everything under `p` (symlinks skipped).
@@ -128,7 +169,11 @@ pub fn find(is_admin: bool) -> Vec<Suggestion> {
                    dirs: Vec<PathBuf>,
                    files: Vec<PathBuf>,
                    needs_admin: bool| {
-        let size = sum_dirs(&dirs) + sum_files(&files);
+        let in_dirs = match keep_newer_for(id) {
+            Some(age) => dirs.iter().map(|d| old_files(d, age, false)).sum(),
+            None => sum_dirs(&dirs),
+        };
+        let size = in_dirs + sum_files(&files);
         if size > 0 || (needs_admin && !is_admin) {
             out.push(Suggestion {
                 id,
@@ -139,6 +184,7 @@ pub fn find(is_admin: bool) -> Vec<Suggestion> {
                 dirs,
                 files,
                 to_recycle_bin: false,
+                keep_newer: keep_newer_for(id),
                 special: Special::None,
                 needs_admin,
             });
@@ -157,7 +203,7 @@ pub fn find(is_admin: bool) -> Vec<Suggestion> {
     add(
         "temp",
         "Temporary files",
-        "Your temp folder and Windows' temp folder.",
+        "Your temp folder and Windows' temp folder. Files from the last 24 hours are left alone.",
         Kind::Safe,
         existing([temp.clone(), windir.join("Temp")]),
         vec![],
@@ -273,6 +319,7 @@ pub fn find(is_admin: bool) -> Vec<Suggestion> {
             dirs: vec![],
             files: installers,
             to_recycle_bin: true,
+            keep_newer: None,
             special: Special::None,
             needs_admin: false,
         });
@@ -289,6 +336,7 @@ pub fn find(is_admin: bool) -> Vec<Suggestion> {
             dirs: vec![],
             files: vec![],
             to_recycle_bin: false,
+            keep_newer: None,
             special: Special::RecycleBin,
             needs_admin: false,
         });
@@ -314,6 +362,7 @@ pub fn find(is_admin: bool) -> Vec<Suggestion> {
             dirs: vec![],
             files: vec![],
             to_recycle_bin: false,
+            keep_newer: None,
             special: Special::Hibernation,
             needs_admin: true,
         });
@@ -355,7 +404,12 @@ pub fn clean(s: &Suggestion) -> u64 {
     }
     let before = sum_dirs(&s.dirs) + sum_files(&s.files);
     for d in &s.dirs {
-        clear_contents(d);
+        match s.keep_newer {
+            Some(age) => {
+                old_files(d, age, true);
+            }
+            None => clear_contents(d),
+        }
     }
     if s.to_recycle_bin {
         for f in &s.files {
@@ -368,4 +422,26 @@ pub fn clean(s: &Suggestion) -> u64 {
     }
     let after = sum_dirs(&s.dirs) + sum_files(&s.files);
     before.saturating_sub(after)
+}
+
+#[cfg(test)]
+mod age_tests {
+    use super::*;
+
+    #[test]
+    fn new_temp_files_are_left_alone() {
+        let d = std::env::temp_dir().join(format!("flash-size-age-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("installer")).unwrap();
+        std::fs::write(d.join("installer/setup.dat"), "12345").unwrap();
+        std::fs::write(d.join("a.tmp"), "123").unwrap();
+        old_files(&d, Duration::from_secs(3600), true);
+        assert!(d.join("installer/setup.dat").exists() && d.join("a.tmp").exists());
+        std::thread::sleep(Duration::from_millis(60));
+        let age = Duration::from_millis(20);
+        assert_eq!(old_files(&d, age, false), 8);
+        assert!(d.join("a.tmp").exists());
+        assert_eq!(old_files(&d, age, true), 8);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 }

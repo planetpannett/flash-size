@@ -410,7 +410,10 @@ impl Settings {
         if let Some(dir) = p.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(p, self.to_ini())
+        // A new file, then swapped in, so a crash or full disk can't leave half a settings file.
+        let tmp = p.with_extension("tmp");
+        std::fs::write(&tmp, self.to_ini())?;
+        std::fs::rename(&tmp, p)
     }
 
     /// Smallest size shown when "hide items smaller than" is on.

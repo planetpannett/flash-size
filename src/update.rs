@@ -16,6 +16,8 @@ pub struct Release {
     pub page: String,
     /// (download address, file name) of the Setup .exe
     pub installer: Option<(String, String)>,
+    /// SHA-256 GitHub lists for it (lower-case hex; empty if there isn't one)
+    pub sha256: String,
 }
 
 pub fn current() -> &'static str {
@@ -138,12 +140,31 @@ pub fn parse(json: &str) -> Result<Release, String> {
         let l = name.to_lowercase();
         (l.ends_with(".exe") && l.contains("setup")).then_some((u, name))
     });
+    let sha256 = installer.as_ref().map(|(url, _)| checksum(json, url)).unwrap_or_default();
     Ok(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         notes,
         page,
         installer,
+        sha256,
     })
+}
+
+/// The SHA-256 listed for the file at `url`: in GitHub's answer each file's "digest" comes just
+/// before its "browser_download_url".
+fn checksum(json: &str, url: &str) -> String {
+    let before = json.find(url).map(|i| &json[..i]).unwrap_or("");
+    let own = before.rfind("\"digest\"").map(|i| &before[i..]).unwrap_or("");
+    // (not the one of the file before it)
+    if own.matches("browser_download_url").count() != 1 {
+        return String::new();
+    }
+    string_values(own, "digest")
+        .first()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .filter(|h| h.len() == 64 && h.chars().all(|c| c.is_ascii_hexdigit()))
+        .unwrap_or("")
+        .to_ascii_lowercase()
 }
 
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
@@ -196,7 +217,10 @@ pub fn latest() -> Result<Release, String> {
 }
 
 /// Download the installer into the temp folder.
-pub fn download(url: &str, name: &str) -> Result<PathBuf, String> {
+pub fn download(url: &str, name: &str, sha256: &str) -> Result<PathBuf, String> {
+    if sha256.is_empty() {
+        return Err("GitHub hasn't listed a checksum for this download yet. Try again later".into());
+    }
     let safe: String = name
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || ".-_".contains(c) { c } else { '_' })
@@ -212,14 +236,44 @@ pub fn download(url: &str, name: &str) -> Result<PathBuf, String> {
         run("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script])?;
     }
     match std::fs::metadata(&dest) {
-        Ok(m) if m.len() > 100_000 => Ok(dest),
-        _ => Err("The download didn't finish".into()),
+        Ok(m) if m.len() > 100_000 => {}
+        _ => return Err("The download didn't finish".into()),
     }
+    // Exactly the file that was released, not a damaged or swapped one
+    if file_sha256(&dest).map_err(|e| format!("Couldn't check the download ({e})"))? != sha256 {
+        let _ = std::fs::remove_file(&dest);
+        return Err("The download doesn't match the released file, so it was thrown away. Try again".into());
+    }
+    Ok(dest)
+}
+
+fn file_sha256(p: &std::path::Path) -> std::io::Result<String> {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    std::io::copy(&mut std::fs::File::open(p)?, &mut h)?;
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checksums() {
+        let (a, b) = ("ab".repeat(32), "cd".repeat(32));
+        let file = |name: &str, digest: &str| format!("{{\"name\":\"{name}\",\"digest\":{digest},\"browser_download_url\":\"https://x/{name}\"}}");
+        let json = format!("{{\"tag_name\":\"v9.0.0\",\"assets\":[{},{}]}}", file("notes.txt", &format!("\"sha256:{a}\"")), file("App-Setup.exe", &format!("\"sha256:{b}\"")));
+        assert_eq!(parse(&json).unwrap().sha256, b);
+        // none listed for the setup: never the other file's
+        let json = format!("{{\"tag_name\":\"v9.0.0\",\"assets\":[{},{{\"browser_download_url\":\"https://x/App-Setup.exe\"}}]}}", file("notes.txt", &format!("\"sha256:{a}\"")));
+        assert_eq!(parse(&json).unwrap().sha256, "");
+        let json = format!("{{\"tag_name\":\"v9.0.0\",\"assets\":[{}]}}", file("App-Setup.exe", "null"));
+        assert_eq!(parse(&json).unwrap().sha256, "");
+        let f = std::env::temp_dir().join(format!("sum-{}", std::process::id()));
+        std::fs::write(&f, "abc").unwrap();
+        assert_eq!(file_sha256(&f).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        let _ = std::fs::remove_file(f);
+    }
 
     #[test]
     fn versions() {

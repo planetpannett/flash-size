@@ -1,6 +1,6 @@
 [package]
 name = "flash-size"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Fast disk space analyser"
 authors = ["Anthony Pannett"]
@@ -20,6 +20,8 @@ rayon = "1.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 trash = "5"
 rfd = "0.15"
+# Checks a downloaded update against the checksum GitHub lists for it.
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"

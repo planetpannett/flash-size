@@ -996,11 +996,12 @@ impl App {
             platform::open(Path::new(&r.page));
             return;
         };
+        let sha256 = r.sha256.clone();
         self.update_view = Some(UpdateView::Downloading(r));
         let tx = self.tx.clone();
         let ctx = self.egui_ctx.clone();
         let _ = std::thread::Builder::new().name("download".into()).spawn(move || {
-            let res = update::download(&url, &name);
+            let res = update::download(&url, &name, &sha256);
             let _ = tx.send(Msg::UpdateDownloaded(res));
             ctx.request_repaint();
         });
